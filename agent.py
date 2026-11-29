@@ -1731,8 +1731,14 @@ def ensure_single_agent_instance():
 
 
 def send_startup_announcement():
-    """Notify Telegram chat that this PC has booted and is online, retrying until network is up."""
+    """Notify Telegram chat that this PC has booted and is online, retrying until network is up (if enabled)."""
     global TELEGRAM_BOT_TOKEN, AUTHORIZED_USER_IDS
+
+    # By default, do NOT spam Telegram directly from agent. The central Commander Bot manages fleet status.
+    enable_agent_startup = os.getenv("ENABLE_AGENT_TELEGRAM_STARTUP", "false").strip().lower() in ("1", "true", "yes")
+    if not enable_agent_startup:
+        logger.info("Direct agent Telegram startup announcement disabled (managed by Commander Bot).")
+        return
 
     # Ensure tokens are loaded even if agent.env was generated with delays
     if not TELEGRAM_BOT_TOKEN or not AUTHORIZED_USER_IDS:
@@ -1807,8 +1813,9 @@ def main():
         )
         relay.start()
 
-        # 2. Dispatch immediate startup Telegram notification
-        threading.Thread(target=send_startup_announcement, daemon=True).start()
+        # 2. Dispatch immediate startup Telegram notification (if explicitly enabled)
+        if os.getenv("ENABLE_AGENT_TELEGRAM_STARTUP", "false").strip().lower() in ("1", "true", "yes"):
+            threading.Thread(target=send_startup_announcement, daemon=True).start()
 
         # 3. Run local FastAPI server (keeps main thread alive)
         try:

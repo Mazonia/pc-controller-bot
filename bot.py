@@ -275,11 +275,6 @@ class AgentClient:
         """True if target PC is local host (127.0.0.1 or localhost) - bypasses internet/cloud entirely."""
         return self.ip in ("127.0.0.1", "localhost", "::1")
 
-    @property
-    def is_local(self) -> bool:
-        """Check if PC agent is running locally on the same host machine."""
-        return self.ip in ("127.0.0.1", "localhost", "::1")
-
     def is_relay_online(self) -> bool:
         """Check if PC is connected to the Cloud Relay."""
         if commander_relay and commander_relay.is_connected:
@@ -5926,6 +5921,65 @@ async def local_agent_watchdog():
 #   MAIN
 # ═══════════════════════════════════════════════════════════════════════
 
+_bot_instance_mutex = None
+_bot_instance_socket = None
+
+def acquire_bot_single_instance_lock() -> bool:
+    """Enforce strictly single bot instance on the system using a named mutex and socket lock."""
+    global _bot_instance_mutex, _bot_instance_socket
+    if _bot_instance_mutex is not None or _bot_instance_socket is not None:
+        return True
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ERROR_ALREADY_EXISTS = 183
+            kernel32 = ctypes.windll.kernel32
+            mutex_name = "Local\\PC_Remote_Sentinel_Commander_Mutex_9230"
+            m = kernel32.CreateMutexW(None, False, mutex_name)
+            last_err = kernel32.GetLastError()
+            if last_err == ERROR_ALREADY_EXISTS:
+                if m:
+                    kernel32.CloseHandle(m)
+                logger.error("Another instance of PC Sentinel Commander Bot is already active. Exiting duplicate.")
+                return False
+            _bot_instance_mutex = m
+        except Exception as e:
+            logger.debug(f"Win32 mutex check note: {e}")
+
+    # Socket bind (dual-layer protection: cross-session and cross-platform)
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        s.bind(("127.0.0.1", 49285))
+        s.listen(1)
+        _bot_instance_socket = s
+        return True
+    except OSError:
+        logger.error("Another instance of PC Sentinel Commander Bot is already bound to port 49285. Exiting duplicate.")
+        release_bot_single_instance_lock()
+        return False
+
+
+def release_bot_single_instance_lock():
+    """Release mutex and socket locks."""
+    global _bot_instance_mutex, _bot_instance_socket
+    if sys.platform == "win32" and _bot_instance_mutex:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(_bot_instance_mutex)
+        except Exception:
+            pass
+        _bot_instance_mutex = None
+    if _bot_instance_socket:
+        try:
+            _bot_instance_socket.close()
+        except Exception:
+            pass
+        _bot_instance_socket = None
+
+
 def ensure_single_bot_instance():
     """Terminate any stale older instances of THIS bot to prevent Telegram polling conflicts."""
     import psutil
@@ -5961,6 +6015,10 @@ def main():
 
     # Terminate any duplicate bot instance to avoid Telegram Conflict errors
     ensure_single_bot_instance()
+
+    # Hard single-instance process lock (named mutex & socket lock)
+    if not acquire_bot_single_instance_lock():
+        sys.exit(2)
 
     # Auto-spawn local agent on Windows so Host PC is active immediately
     ensure_local_agent_running()
@@ -6071,6 +6129,11 @@ def main():
                 except Exception:
                     pass
 
+        # Debouncing and suppression tracking for fleet notifications
+        bot_boot_time = time.time()
+        _last_reconnect_notice: dict[str, float] = {}
+        _notified_new_pcs: set[str] = set()
+
         def on_fleet_status(pc_name: str, status_data: dict, is_new: bool):
             fleet_data = load_fleet()
             known_names = {pc.get("name") for pc in fleet_data.get("pcs", [])}
@@ -6086,18 +6149,63 @@ def main():
                 logger.info(f"Auto-registered new PC '{pc_name}' into fleet.json")
 
             net_desc = status_data.get("network", "Remote")
-            banner = "🎉 <b>New PC Discovered!</b>" if is_truly_new else "🟢 <b>PC Reconnected!</b>"
+
+            # Notification Minimization Rules:
+            # 1. New PC discovery alert: sent at most once per newly registered machine outside startup burst
+            if is_truly_new and pc_name not in _notified_new_pcs:
+                _notified_new_pcs.add(pc_name)
+                # Suppress notification storm if bot just booted with empty/reloaded fleet
+                if time.time() - bot_boot_time > 15.0:
+                    notice_text = (
+                        f"🎉 <b>New PC Discovered!</b>\n\n"
+                        f"🖥️ <b>PC Name:</b> <code>{html.escape(pc_name)}</code>\n"
+                        f"🌐 <b>Network:</b> <code>{html.escape(net_desc)}</code>\n"
+                        f"📡 <b>Status:</b> Online via Cloud Relay\n"
+                        f"🕒 <b>Time:</b> <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>\n\n"
+                        f"✨ <i>Ready to control! Send /pcs or /start to switch to this PC.</i>"
+                    )
+                    for uid in config.AUTHORIZED_USER_IDS:
+                        try:
+                            asyncio.create_task(application.bot.send_message(
+                                chat_id=uid, text=notice_text, parse_mode="HTML", disable_notification=True
+                            ))
+                        except Exception as e:
+                            logger.debug(f"Could not send fleet notice to {uid}: {e}")
+                return
+
+            # 2. Reconnection alert: Silent by default to prevent spamming chat on sleep/wake or Wi-Fi reconnects
+            notify_reconnect = getattr(config, "NOTIFY_ON_RECONNECT", False)
+            if not notify_reconnect:
+                logger.debug(f"Fleet PC '{pc_name}' reconnected ({net_desc}). Notification suppressed (silent).")
+                return
+
+            # If user explicitly opted-in to reconnect notifications:
+            # Enforce 60s startup grace period and 30-min per-PC cooldown
+            now = time.time()
+            if now - bot_boot_time < 60.0:
+                logger.debug(f"Suppressing startup reconnect notice for {pc_name}")
+                return
+
+            last_sent = _last_reconnect_notice.get(pc_name, 0.0)
+            cooldown = getattr(config, "RECONNECT_NOTIFY_COOLDOWN_SECONDS", 1800)
+            if now - last_sent < cooldown:
+                logger.debug(f"Suppressing rapid reconnect notice for {pc_name} (cooldown {cooldown}s)")
+                return
+
+            _last_reconnect_notice[pc_name] = now
             notice_text = (
-                f"{banner}\n\n"
+                f"🟢 <b>PC Reconnected!</b>\n\n"
                 f"🖥️ <b>PC Name:</b> <code>{html.escape(pc_name)}</code>\n"
                 f"🌐 <b>Network:</b> <code>{html.escape(net_desc)}</code>\n"
                 f"📡 <b>Status:</b> Online via Cloud Relay\n"
                 f"🕒 <b>Time:</b> <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>\n\n"
-                f"✨ <i>Ready to control! Send /pcs or /start to switch to this PC.</i>"
+                f"✨ <i>Send /pcs or /start to switch to this PC.</i>"
             )
             for uid in config.AUTHORIZED_USER_IDS:
                 try:
-                    asyncio.create_task(application.bot.send_message(chat_id=uid, text=notice_text, parse_mode="HTML"))
+                    asyncio.create_task(application.bot.send_message(
+                        chat_id=uid, text=notice_text, parse_mode="HTML", disable_notification=True
+                    ))
                 except Exception as e:
                     logger.debug(f"Could not send fleet notice to {uid}: {e}")
 
@@ -6115,16 +6223,20 @@ def main():
 
         if fleet_secret_is_weak():
             logger.critical("FLEET_SECRET is missing/default/weak — agents are in quarantine. Use /rotatesecret.")
-            for uid in config.AUTHORIZED_USER_IDS:
-                try:
-                    asyncio.create_task(application.bot.send_message(
-                        chat_id=uid, parse_mode="HTML",
-                        text=("🔐 <b>SECURITY: weak fleet secret</b>\n"
-                              "Your fleet uses a missing/public default secret on a public broker, so anyone could "
-                              "command your PCs. Updated agents now run in quarantine.\n"
-                              "Run <code>/rotatesecret</code> to secure the fleet.")))
-                except Exception:
-                    pass
+            notify_startup = getattr(config, "NOTIFY_ON_STARTUP", False)
+            if notify_startup:
+                for uid in config.AUTHORIZED_USER_IDS:
+                    try:
+                        asyncio.create_task(application.bot.send_message(
+                            chat_id=uid, parse_mode="HTML",
+                            text=("🔐 <b>SECURITY: weak fleet secret</b>\n"
+                                  "Your fleet uses a missing/public default secret on a public broker, so anyone could "
+                                  "command your PCs. Updated agents now run in quarantine.\n"
+                                  "Run <code>/rotatesecret</code> to secure the fleet."),
+                            disable_notification=True,
+                        ))
+                    except Exception:
+                        pass
 
         cmds = [
             BotCommand("status", "System Diagnostics (CPU, RAM, Uptime)"),
@@ -6170,34 +6282,38 @@ def main():
         except Exception:
             pass
 
-        # Startup notification
-        health = await check_fleet_health(fleet)
-        online_count = sum(1 for v in health.values() if v.get("online"))
+        # Startup notification (optional & silent to prevent restart spam)
+        notify_startup = getattr(config, "NOTIFY_ON_STARTUP", False)
+        if notify_startup:
+            health = await check_fleet_health(fleet)
+            online_count = sum(1 for v in health.values() if v.get("online"))
 
-        lines = []
-        for pc in fleet.get("pcs", []):
-            name = pc["name"]
-            label = pc.get("label", name)
-            h_info = health.get(name, {})
-            online = h_info.get("online", False)
-            net_str = h_info.get("network", "")
-            badge = f" <i>({net_str})</i>" if online and net_str else ""
-            lines.append(f"{'🟢' if online else '🔴'} {html.escape(label)}{badge}")
-        fleet_list = "\n".join(lines) if lines else "<i>No PCs registered yet (plug pendrive into PC to auto-add)</i>"
+            lines = []
+            for pc in fleet.get("pcs", []):
+                name = pc["name"]
+                label = pc.get("label", name)
+                h_info = health.get(name, {})
+                online = h_info.get("online", False)
+                net_str = h_info.get("network", "")
+                badge = f" <i>({net_str})</i>" if online and net_str else ""
+                lines.append(f"{'🟢' if online else '🔴'} {html.escape(label)}{badge}")
+            fleet_list = "\n".join(lines) if lines else "<i>No PCs registered yet (plug pendrive into PC to auto-add)</i>"
 
-        startup_msg = (
-            f"🛡️ <b>FLEET COMMAND CENTER ONLINE</b> ⚡\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📡 <b>Fleet:</b> <code>{online_count}/{len(fleet.get('pcs', []))}</code> PCs online\n"
-            f"☁️ <b>Cloud Relay:</b> <code>{'Connected' if commander_relay.is_connected else 'Connecting...'}</code>\n\n"
-            f"{fleet_list}\n\n"
-            f"<i>Send /start to begin controlling your PCs.</i>"
-        )
-        for uid in config.AUTHORIZED_USER_IDS:
-            try:
-                await application.bot.send_message(chat_id=uid, text=startup_msg, parse_mode="HTML")
-            except Exception:
-                pass
+            startup_msg = (
+                f"🛡️ <b>FLEET COMMAND CENTER ONLINE</b> ⚡\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📡 <b>Fleet:</b> <code>{online_count}/{len(fleet.get('pcs', []))}</code> PCs online\n"
+                f"☁️ <b>Cloud Relay:</b> <code>{'Connected' if commander_relay.is_connected else 'Connecting...'}</code>\n\n"
+                f"{fleet_list}\n\n"
+                f"<i>Send /start to begin controlling your PCs.</i>"
+            )
+            for uid in config.AUTHORIZED_USER_IDS:
+                try:
+                    await application.bot.send_message(
+                        chat_id=uid, text=startup_msg, parse_mode="HTML", disable_notification=True
+                    )
+                except Exception:
+                    pass
 
         # Start event polling background task (LAN fallback)
         asyncio.create_task(poll_agent_events(application))

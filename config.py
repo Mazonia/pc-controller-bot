@@ -32,6 +32,11 @@ SESSION_TIMEOUT_MINS = int(os.getenv("SESSION_TIMEOUT_MINS", "60"))
 ENABLE_PUBLIC_TUNNEL = os.getenv("ENABLE_PUBLIC_TUNNEL", "true").strip().lower() in ("1", "true", "yes")
 STREAM_PORT = int(os.getenv("STREAM_PORT", "8585"))
 
+# Notification Minimization & Chat Overload Protection
+NOTIFY_ON_RECONNECT = os.getenv("NOTIFY_ON_RECONNECT", "false").strip().lower() in ("1", "true", "yes")
+NOTIFY_ON_STARTUP = os.getenv("NOTIFY_ON_STARTUP", "false").strip().lower() in ("1", "true", "yes")
+RECONNECT_NOTIFY_COOLDOWN_SECONDS = int(os.getenv("RECONNECT_NOTIFY_COOLDOWN_SECONDS", "1800"))
+
 
 def update_pin(new_pin: str) -> bool:
     """Dynamically set or clear the BOT_PIN and persist to .env."""

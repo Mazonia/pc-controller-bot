@@ -73,6 +73,15 @@ if exist "%~dp0pc-sentinel.exe" (
 :run_loop
 echo [%TIME%] Starting PC Remote Sentinel Bot as [!EXEC_CMD!]...
 "!EXEC_CMD!" bot.py
-echo [%TIME%] [!] Bot stopped (exit code %errorlevel%). Auto-restarting in 3 seconds...
-timeout /t 3 /nobreak >nul
+set "EXIT_CODE=%errorlevel%"
+if "!EXIT_CODE!"=="0" (
+    echo [%TIME%] Bot exited normally. Stopping runner.
+    exit /b 0
+)
+if "!EXIT_CODE!"=="2" (
+    echo [%TIME%] Another instance is already running. Stopping runner.
+    exit /b 0
+)
+echo [%TIME%] [!] Bot stopped (exit code !EXIT_CODE!). Auto-restarting in 5 seconds...
+timeout /t 5 /nobreak >nul
 goto :run_loop
