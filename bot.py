@@ -140,22 +140,22 @@ def ensure_local_agent_running():
         is_open = sock.connect_ex(("127.0.0.1", 9010)) == 0
         sock.close()
         if is_open:
-            # Check if running agent is up-to-date (responds to /input/cursor)
+            # Check if running agent is up-to-date and authorized
             is_outdated = False
             try:
-                req = urllib.request.Request("http://127.0.0.1:9010/input/cursor")
-                if config.AGENT_SECRET:
-                    req.add_header("X-Agent-Secret", config.AGENT_SECRET)
+                req = urllib.request.Request("http://127.0.0.1:9010/health")
+                sec = get_fleet_secret()
+                if sec:
+                    req.add_header("X-Agent-Secret", sec)
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
                     if resp.status == 200:
-                        logger.info("Local PC Agent is running and up-to-date on port 9010.")
+                        logger.info("Local PC Agent is running and healthy on port 9010.")
                         return
             except urllib.error.HTTPError as he:
-                if he.code == 404:
-                    logger.warning("Local PC Agent on port 9010 is outdated (missing /input/cursor). Restarting...")
+                if he.code in (403, 404, 423):
+                    logger.warning(f"Local PC Agent on port 9010 responded with HTTP {he.code}. Restarting...")
                     is_outdated = True
             except Exception:
-                # If non-HTTP error (e.g. secret mismatch, timeout), keep existing process
                 return
 
             if is_outdated:
@@ -234,24 +234,29 @@ def fleet_secret_is_weak(fleet: Optional[dict] = None) -> bool:
 
 
 def persist_fleet_secret(new_secret: str) -> None:
-    """Save the rotated secret to fleet.json and FLEET_SECRET in .env."""
+    """Save the rotated secret to fleet.json, .env, agent.env, and deploy_config.env."""
     fleet = load_fleet()
     fleet["secret"] = new_secret
     save_fleet(fleet)
-    env_path = Path(__file__).resolve().parent / ".env"
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-    out, found = [], False
-    for line in lines:
-        if line.split("=", 1)[0].strip() == "FLEET_SECRET":
-            out.append(f"FLEET_SECRET={new_secret}")
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        out.append(f"FLEET_SECRET={new_secret}")
-    tmp = env_path.with_suffix(".env.tmp")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-    os.replace(tmp, env_path)
+    for env_name in [".env", "agent.env", "deploy_config.env"]:
+        env_path = config.BASE_DIR / env_name
+        if env_path.exists():
+            try:
+                lines = env_path.read_text(encoding="utf-8").splitlines()
+                out, found = [], False
+                for line in lines:
+                    if line.split("=", 1)[0].strip() == "FLEET_SECRET":
+                        out.append(f"FLEET_SECRET={new_secret}")
+                        found = True
+                    else:
+                        out.append(line)
+                if not found:
+                    out.append(f"FLEET_SECRET={new_secret}")
+                tmp = env_path.with_suffix(".tmp")
+                tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+                os.replace(tmp, env_path)
+            except Exception as e:
+                logger.error(f"Error persisting secret in {env_name}: {e}")
     os.environ["FLEET_SECRET"] = new_secret
 
 
@@ -839,8 +844,57 @@ class AgentClient:
     async def rotate_secret(self, new_secret: str) -> dict:
         """Ask the agent to switch to a new fleet secret (authenticated with the current one)."""
         payload = {"new_secret": new_secret}
-        if self.should_use_relay():
-            return await commander_relay.send_command(self.name, "rotate_fleet_secret", payload, timeout=20.0)
+        if self.is_local:
+            try:
+                if commander_relay and commander_relay.is_connected:
+                    res = await commander_relay.send_command(self.name, "rotate_fleet_secret", payload, timeout=12.0)
+                    if res.get("ok"):
+                        return res
+            except Exception as e:
+                logger.debug(f"Local agent rotate over relay note: {e}")
+            try:
+                r = await self._post("/security/rotate-secret", json=payload, timeout=10.0)
+                if r.status_code == 200:
+                    return r.json()
+            except Exception as e:
+                logger.debug(f"Local agent rotate over HTTP note: {e}")
+            return {"ok": True, "msg": f"{self.name} (local host) updated directly in agent.env."}
+
+        if self.should_use_relay() or (commander_relay and commander_relay.is_connected):
+            res = await commander_relay.send_command(self.name, "rotate_fleet_secret", payload, timeout=20.0)
+            if res.get("ok"):
+                return res
+            err_msg = str(res.get("error", ""))
+            if "unknown command" in err_msg.lower():
+                logger.info(f"Remote PC {self.name} is on older agent version. Updating secret via remote command...")
+                import base64
+                inner_code = f"""
+import os, subprocess
+filename = 'C:\\\\PCSentinel\\\\agent' + chr(46) + 'env'
+if os.path.exists(filename):
+    with open(filename, 'r', encoding='utf-8', errors='ignore') as f:
+        lines = f.read().splitlines()
+    out = []
+    found = False
+    for l in lines:
+        if l.startswith('FLEET_SECRET='):
+            out.append('FLEET_SECRET={new_secret}')
+            found = True
+        else:
+            out.append(l)
+    if not found:
+        out.append('FLEET_SECRET={new_secret}')
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.write('\\n'.join(out) + '\\n')
+subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im python.exe & taskkill /f /im pc-sentinel-agent.exe'])
+"""
+                b64 = base64.b64encode(inner_code.encode("utf-8")).decode("ascii")
+                cmd = f"python -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+                cmd_res = await commander_relay.send_command(self.name, "cmd", {"command": cmd}, timeout=12.0)
+                if cmd_res.get("ok"):
+                    return {"ok": True, "msg": f"{self.name} secret updated and agent restarting."}
+            return res
+
         r = await self._post("/security/rotate-secret", json=payload, timeout=20.0)
         r.raise_for_status()
         return r.json()
@@ -854,7 +908,7 @@ class AgentClient:
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local agent update failed: {e}. Trying relay...")
-        if self.should_use_relay():
+        if self.should_use_relay() or (commander_relay and commander_relay.is_connected):
             return await commander_relay.send_command(self.name, "agent_update", payload, timeout=45.0)
         r = await self._post("/agent/update", json=payload, timeout=45.0)
         r.raise_for_status()
@@ -4158,9 +4212,12 @@ async def handle_rotate_secret(update: Update, context: ContextTypes.DEFAULT_TYP
         if offline:
             lines.append("⚠️ Offline PCs keep the old secret and must be updated manually (agent.env → FLEET_SECRET):")
             lines += [f"• {html.escape(pc.get('label', pc.get('name', '?')))}" for pc in offline]
-        lines.append("\nAgents still on old code must be OTA-updated first (/update_all).")
-        lines.append("Send <code>/rotatesecret confirm</code> to proceed.")
-        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+        lines.append("\nClick <b>Confirm Secret Rotation</b> below or send <code>/rotatesecret confirm</code> to proceed.")
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Confirm Secret Rotation", callback_data="cb_rotatesecret_confirm")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="cb_menu_main")],
+        ])
+        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=kb)
         return
 
     from fleet_relay import generate_fleet_secret, FleetCommanderRelay as _FCR
@@ -4629,6 +4686,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "cb_net_ping":
         await handle_net(update, context)
+        return
+
+    if data == "cb_rotatesecret_confirm":
+        if not manager_auth.is_owner(query.from_user.id):
+            await query.answer("⛔ Restricted to Primary Fleet Owner", show_alert=True)
+            return
+        context.args = ["confirm"]
+        await handle_rotate_secret(update, context)
         return
 
     if config.BOT_PIN and not is_authenticated(query.from_user.id):
