@@ -55,7 +55,7 @@ logger.add(
     retention="7 days",
     level="DEBUG",
     backtrace=True,
-    diagnose=True,
+    diagnose=False,  # diagnose=True dumps local variables (secrets, tokens) into the log file
     encoding="utf-8",
 )
 
@@ -84,6 +84,8 @@ from system_controller import SystemController
 from screen_caster import screen_caster, get_active_window_title
 from fleet_relay import (
     FleetAgentRelay,
+    FleetCrypto,
+    LanAuthVerifier,
     get_network_info,
     is_weak_secret,
     allow_insecure_secret,
@@ -692,6 +694,9 @@ def handle_relay_command(data: dict) -> dict:
             "lan_url": res.get("lan_url", ""),
             "public_url": res.get("public_url", ""),
             "token": res.get("token", ""),
+            "view_lan_url": res.get("view_lan_url", ""),
+            "view_public_url": res.get("view_public_url", ""),
+            "view_token": res.get("view_token", ""),
             "pc_name": PC_NAME,
         }
 
@@ -1120,37 +1125,107 @@ def _alarm_callback(label: str, time_str: str):
 # ═══════════════════════════════════════════════════════════════════════
 
 LAN_QUARANTINE_PATHS = {"/health", "/status", "/security/rotate-secret"}
+LAN_MAX_BODY_BYTES = 120 * 1024 * 1024
+_lan_verifier = LanAuthVerifier()
 
 
-async def verify_secret(request: Request):
+def _allow_legacy_lan_auth() -> bool:
+    return os.getenv("ALLOW_LEGACY_LAN_AUTH", "").strip().lower() in ("1", "true", "yes")
+
+
+def check_lan_request(method: str, raw_target: bytes, body: bytes, headers: dict, client_host: str, path: str):
     """
-    Validate the shared secret header on LAN requests. Always enforced: the
-    expected value is AGENT_SECRET, or FLEET_SECRET (what the bot sends) when
-    AGENT_SECRET is unset. Previously an empty AGENT_SECRET meant NO auth on a
-    0.0.0.0 server exposing /cmd, /upload, /file and /agent/update.
+    Authenticate one LAN request. Returns (status_code, detail); 200 means allowed.
+
+    Requests must carry an HMAC signature (see fleet_relay.sign_lan_request): the
+    fleet secret itself never travels over the network. The old X-Agent-Secret
+    header is only honoured from loopback (the co-located bot during upgrade), or
+    everywhere if ALLOW_LEGACY_LAN_AUTH=true.
     """
     expected = AGENT_SECRET or FLEET_SECRET
-    token = request.headers.get("X-Agent-Secret", "")
-    if not expected or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=403, detail="Invalid agent secret")
-    if is_weak_secret(expected) and not allow_insecure_secret() and request.url.path not in LAN_QUARANTINE_PATHS:
-        raise HTTPException(
-            status_code=423,
-            detail="Agent in security quarantine (weak/default secret). Rotate the fleet secret first.",
-        )
+    if not expected:
+        return 403, "Agent has no secret configured"
+    ok, reason = _lan_verifier.verify(expected, method, raw_target, body, headers)
+    if not ok:
+        legacy = headers.get("x-agent-secret", "")
+        loopback = client_host in ("127.0.0.1", "::1", "localhost")
+        if legacy and (loopback or _allow_legacy_lan_auth()) and hmac.compare_digest(
+            legacy.encode("utf-8"), expected.encode("utf-8")
+        ):
+            ok = True
+        else:
+            return 403, f"Invalid agent signature ({reason})"
+    if is_weak_secret(expected) and not allow_insecure_secret() and path not in LAN_QUARANTINE_PATHS:
+        return 423, "Agent in security quarantine (weak/default secret). Rotate the fleet secret first."
+    return 200, "ok"
+
+
+class LanAuthMiddleware:
+    """Buffers the body, verifies the signature over it, then replays it to the app."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        body = b""
+        more = True
+        while more:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > LAN_MAX_BODY_BYTES:
+                return await JSONResponse({"detail": "Request body too large"}, status_code=413)(scope, receive, send)
+
+        raw_target = scope.get("raw_path") or scope["path"].encode("utf-8")
+        if scope.get("query_string"):
+            raw_target += b"?" + scope["query_string"]
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        client_host = (scope.get("client") or ("", 0))[0]
+        status, detail = check_lan_request(scope["method"], raw_target, body, headers, client_host, scope["path"])
+        if status != 200:
+            return await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 app = FastAPI(
     title=f"PC Sentinel Agent — {PC_NAME}",
     docs_url=None,
     redoc_url=None,
-    dependencies=[Depends(verify_secret)],
+    openapi_url=None,
 )
+app.add_middleware(LanAuthMiddleware)
 
 
 @app.post("/security/rotate-secret")
 async def lan_rotate_secret(request: Request):
     body = await request.json()
+    # The new secret travels encrypted with the current one: plain HTTP must not reveal it.
+    if body.get("enc"):
+        import base64
+        try:
+            inner = FleetCrypto(AGENT_SECRET or FLEET_SECRET).decrypt(base64.b64decode(body["enc"]))
+        except Exception:
+            inner = None
+        if not inner:
+            raise HTTPException(400, "Could not decrypt rotation payload")
+        return rotate_fleet_secret(str(inner.get("new_secret", "")))
+    if not _allow_legacy_lan_auth():
+        raise HTTPException(400, "Plaintext secret rotation over LAN is disabled; update the bot.")
     return rotate_fleet_secret(str(body.get("new_secret", "")))
 
 

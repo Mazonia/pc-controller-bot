@@ -1228,7 +1228,8 @@ class SystemController:
                     if str(w["hwnd"]) == str(target) or str(target).lower() in w["title"].lower() or str(target).lower() in w["process"].lower():
                         target_app = w["process"]
                         break
-                subprocess.run(["osascript", "-e", f'tell application "{target_app}" to activate'], check=True)
+                safe_app = str(target_app).replace("\\", "\\\\").replace('"', '\\"')
+                subprocess.run(["osascript", "-e", f'tell application "{safe_app}" to activate'], check=True)
                 return True, f"Focused '{target_app}'"
             except Exception as e:
                 return False, f"macOS focus window error: {e}"
@@ -2065,18 +2066,28 @@ class SystemController:
     @staticmethod
     def speak_text(text: str) -> bool:
         """Speak message aloud on PC/Mac speakers using native Speech Synthesis."""
+        text = str(text or "")[:2000]
         if IS_MAC:
             try:
-                subprocess.Popen(["/usr/bin/say", text])
+                # "--" stops text that starts with "-" being parsed as an option (e.g. "-o file" overwrites files)
+                subprocess.Popen(["/usr/bin/say", "--", text])
                 return True
             except Exception as e:
                 logger.error(f"macOS TTS error: {e}")
                 return False
 
         try:
-            safe_text = text.replace("'", "''").replace('"', '`"')
-            cmd = f'Add-Type -AssemblyName System.Speech; $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; $synth.Speak("{safe_text}")'
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", cmd])
+            # The text is passed through an environment variable, never spliced into the
+            # script: inside a PowerShell string "$(...)" would execute arbitrary commands.
+            cmd = ("Add-Type -AssemblyName System.Speech; "
+                   "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                   "$synth.Speak($env:SENTINEL_TTS_TEXT)")
+            env = dict(os.environ, SENTINEL_TTS_TEXT=text)
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             return True
         except Exception as e:
             logger.error(f"TTS error: {e}")

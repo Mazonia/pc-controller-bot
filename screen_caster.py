@@ -1781,10 +1781,30 @@ class StreamHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"403 Forbidden: Invalid or missing token.")
 
     def authenticate(self) -> bool:
+        """Accept the full-control token or the view-only token; remember which one was used."""
         query = parse_qs(urlparse(self.path).query)
         token_param = query.get("token", [""])[0]
-        expected = self.caster.auth_token or ""
-        return bool(token_param and expected and hmac.compare_digest(token_param.encode("utf-8"), expected.encode("utf-8")))
+        self.token_scope = None
+        self.used_token = ""
+        if not token_param:
+            return False
+        for scope, expected in (("full", self.caster.auth_token or ""),
+                                ("view", getattr(self.caster, "view_token", "") or "")):
+            if expected and hmac.compare_digest(token_param.encode("utf-8"), expected.encode("utf-8")):
+                self.token_scope = scope
+                self.used_token = expected
+                return True
+        return False
+
+    def require_full_control(self) -> bool:
+        """Input, window/desktop control and stop need the full token, not the view-only one."""
+        if getattr(self, "token_scope", None) == "full":
+            return True
+        self.send_response(403)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"403 Forbidden: view-only link.")
+        return False
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1797,7 +1817,7 @@ class StreamHTTPHandler(BaseHTTPRequestHandler):
         self.caster.record_viewer_activity()
 
         if path in ("/", "/index.html"):
-            content = HTML_PLAYER_TEMPLATE.replace("{{TOKEN}}", self.caster.auth_token)
+            content = HTML_PLAYER_TEMPLATE.replace("{{TOKEN}}", self.used_token)
             data = content.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1900,6 +1920,8 @@ class StreamHTTPHandler(BaseHTTPRequestHandler):
                 self.caster.active_viewers = max(0, self.caster.active_viewers - 1)
 
         elif path in ("/input/cursor", "/input/mouse", "/input/type", "/input/key", "/input/gesture"):
+            if not self.require_full_control():
+                return
             self.handle_input_endpoint(path, query=parse_qs(parsed.query), payload={})
 
         else:
@@ -2027,6 +2049,9 @@ class StreamHTTPHandler(BaseHTTPRequestHandler):
         if not self.authenticate():
             self.send_unauthorized()
             return
+        # Every POST changes state on the PC (input, desktops, windows, stop) except stream tuning.
+        if path != "/config" and not self.require_full_control():
+            return
 
         def get_payload() -> dict:
             try:
@@ -2147,6 +2172,7 @@ class ScreenCaster:
         self.capture_thread: Optional[threading.Thread] = None
         
         self.auth_token = ""
+        self.view_token = ""
         self.port = 8585
         self.target_fps = 15
         self.target_width = 1280
@@ -2340,10 +2366,12 @@ class ScreenCaster:
                 "lan_url": f"http://{lan_ip}:{self.port}/?token={self.auth_token}",
                 "public_url": f"{self.public_url}/?token={self.auth_token}" if self.public_url else None,
                 "local_url": f"http://localhost:{self.port}/?token={self.auth_token}",
+                **self._view_urls(lan_ip),
             }
 
         self.port = find_available_port(preferred_port)
-        self.auth_token = secrets.token_urlsafe(12)
+        self.auth_token = secrets.token_urlsafe(16)
+        self.view_token = secrets.token_urlsafe(16)
         self.is_web_streaming = True
         self.last_viewer_activity = time.time()
         self.active_viewers = 0
@@ -2367,7 +2395,7 @@ class ScreenCaster:
             while time.time() - t_wait < 9 and not self.public_url:
                 time.sleep(0.3)
 
-        logger.info(f"Screen cast active on port {self.port} with token {self.auth_token}")
+        logger.info(f"Screen cast active on port {self.port} (public tunnel: {bool(self.public_url)})")
 
         return {
             "ok": True,
@@ -2377,6 +2405,17 @@ class ScreenCaster:
             "lan_url": f"http://{lan_ip}:{self.port}/?token={self.auth_token}",
             "public_url": f"{self.public_url}/?token={self.auth_token}" if self.public_url else None,
             "local_url": f"http://localhost:{self.port}/?token={self.auth_token}",
+            **self._view_urls(lan_ip),
+        }
+
+    def _view_urls(self, lan_ip: str) -> Dict[str, Any]:
+        """View-only links for users who may watch the screen but not control input."""
+        if not (self.is_web_streaming and self.view_token):
+            return {"view_token": "", "view_lan_url": None, "view_public_url": None}
+        return {
+            "view_token": self.view_token,
+            "view_lan_url": f"http://{lan_ip}:{self.port}/?token={self.view_token}",
+            "view_public_url": f"{self.public_url}/?token={self.view_token}" if self.public_url else None,
         }
 
     def stop_web_cast(self) -> bool:
@@ -2400,6 +2439,8 @@ class ScreenCaster:
                 pass
             self.tunnel_process = None
         self.public_url = None
+        self.auth_token = ""
+        self.view_token = ""
         with self.frame_lock:
             self.current_frame = None
         gc.collect()
@@ -2417,6 +2458,7 @@ class ScreenCaster:
             "token": self.auth_token,
             "lan_url": f"http://{lan_ip}:{self.port}/?token={self.auth_token}" if self.is_web_streaming else None,
             "public_url": f"{self.public_url}/?token={self.auth_token}" if (self.is_web_streaming and self.public_url) else None,
+            **self._view_urls(lan_ip),
             "active_viewers": self.active_viewers,
             "target_fps": self.target_fps,
             "active_window": get_active_window_title()

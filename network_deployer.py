@@ -15,6 +15,7 @@
 """
 
 import os
+import secrets
 import sys
 import json
 import socket
@@ -35,6 +36,9 @@ WIN_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "w
 # ========================================================================
 
 DEPLOY_PORT = 9090
+# Random per-run path token. Without it anyone on the LAN could browse the deploy
+# server (and, before the allowlist below, download .env / fleet.json / managers.json).
+DEPLOY_TOKEN = secrets.token_urlsafe(16)
 DEPLOY_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTALL_DEST = r"C:\PCSentinel"
 FLEET_LOG_FILE = os.path.join(DEPLOY_DIR, "fleet_deploy_log.json")
@@ -62,6 +66,8 @@ OPTIONAL_LARGE_FILES = [
     "python-installer.exe",
     "cloudflared.exe",
 ]
+
+SERVABLE_FILES = frozenset(AGENT_CORE_FILES + OPTIONAL_LARGE_FILES)
 
 # ========================================================================
 # UTILITY FUNCTIONS
@@ -282,7 +288,19 @@ class DeployRequestHandler(http.server.SimpleHTTPRequestHandler):
         if "/install" in self.path or "/files/" in self.path or self.path == "/":
             print(f"  [{get_timestamp()}] {client_ip} -> {msg}")
 
+    def _strip_token(self) -> bool:
+        """Require the per-run token as the first path segment, then route on the rest."""
+        prefix = f"/{DEPLOY_TOKEN}"
+        raw = self.path.split("?", 1)[0]
+        if raw != prefix and not raw.startswith(prefix + "/"):
+            return False
+        self.path = raw[len(prefix):] or "/"
+        return True
+
     def do_GET(self):
+        if not self._strip_token():
+            self.send_error(404)
+            return
         if self.path == "/install" or self.path == "/install/":
             self.serve_bootstrap_script()
         elif self.path == "/status":
@@ -297,6 +315,9 @@ class DeployRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._strip_token():
+            self.send_error(404)
+            return
         if self.path == "/report":
             self.handle_report_post()
         else:
@@ -316,7 +337,7 @@ class DeployRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         ps_script = f'''
 $ErrorActionPreference = "SilentlyContinue"
-$ServerURL = "http://{server_ip}:{port}"
+$ServerURL = "http://{server_ip}:{port}/{DEPLOY_TOKEN}"
 $DestDir   = "C:\\PCSentinel"
 
 # --- Auto-elevate to admin ---
@@ -512,9 +533,10 @@ Start-Sleep -Seconds 3
         from urllib.parse import urlparse
         parsed = urlparse(self.path)
         filename = parsed.path.replace("/files/", "")
-        # Security: prevent path traversal
-        if ".." in filename or "/" in filename or "\\" in filename:
-            self.send_error(403)
+        # Security: serve ONLY the installer files. The deploy dir is the project folder and
+        # also holds .env (bot token, PIN), fleet.json, managers.json and audit logs.
+        if filename not in SERVABLE_FILES:
+            self.send_error(404)
             return
         filepath = os.path.join(self.deploy_dir, filename)
         if os.path.exists(filepath) and os.path.isfile(filepath):
@@ -537,7 +559,7 @@ Start-Sleep -Seconds 3
     def serve_landing_page(self):
         """Serve a simple landing page with the one-liner command."""
         server_ip = self.server_ip
-        one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/install | iex"'
+        one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex"'
 
         html = f"""<!DOCTYPE html>
 <html>
@@ -647,7 +669,7 @@ Start-Sleep -Seconds 3
         </ol>
 
         <div class="status">
-            <a href="/status">View deployment status &rarr;</a>
+            <a href="status">View deployment status &rarr;</a>
         </div>
     </div>
 </body>
@@ -723,7 +745,7 @@ def push_deploy_psexec(ip, username, password, server_ip):
         "-u", username, "-p", password,
         "-h", "-d", "-accepteula",
         "powershell.exe", "-ep", "bypass", "-c",
-        f'irm http://{server_ip}:{DEPLOY_PORT}/install | iex',
+        f'irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex',
     ]
 
     try:
@@ -743,11 +765,14 @@ def push_deploy_psexec(ip, username, password, server_ip):
 
 def push_deploy_winrm(ip, username, password, server_ip):
     """Push-deploy using WinRM."""
+    def _psq(value):  # escape for a PowerShell single-quoted string
+        return str(value).replace("'", "''")
+
     ps_cmd = f'''
-$secPass = ConvertTo-SecureString '{password}' -AsPlainText -Force
-$cred = New-Object System.Management.Automation.PSCredential('{username}', $secPass)
-Invoke-Command -ComputerName '{ip}' -Credential $cred -ScriptBlock {{
-    powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/install | iex"
+$secPass = ConvertTo-SecureString '{_psq(password)}' -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential('{_psq(username)}', $secPass)
+Invoke-Command -ComputerName '{_psq(ip)}' -Credential $cred -ScriptBlock {{
+    powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex"
 }}
 '''
     try:
@@ -791,7 +816,7 @@ def print_banner():
 
 
 def print_one_liner(server_ip):
-    one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/install | iex"'
+    one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex"'
     print(f"""
   -----------------------------------------------------------
    INSTALL COMMAND (paste on target PCs):
@@ -910,7 +935,7 @@ def interactive_menu(server_ip):
                 print("\n  No deployment log file found yet.\n")
 
         elif choice == "6":
-            one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/install | iex"'
+            one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex"'
             try:
                 subprocess.run(
                     ["clip.exe"], input=one_liner.encode(), check=True,
@@ -983,7 +1008,7 @@ def main():
     print_one_liner(server_ip)
 
     # Copy to clipboard
-    one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/install | iex"'
+    one_liner = f'powershell -ep bypass -c "irm http://{server_ip}:{DEPLOY_PORT}/{DEPLOY_TOKEN}/install | iex"'
     try:
         subprocess.run(
             ["clip.exe"], input=one_liner.encode(), check=True,

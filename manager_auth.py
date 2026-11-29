@@ -17,6 +17,9 @@ import config
 from loguru import logger
 
 MANAGERS_FILE = config.BASE_DIR / "managers.json"
+# Telegram usernames can be released and re-registered by someone else, so a
+# pre-authorization by @username must not stay claimable forever.
+PENDING_USERNAME_TTL_HOURS = 72
 AUDIT_LOG_FILE = config.BASE_DIR / "audit_log.json"
 
 # Standard Granular Permission Keys
@@ -299,6 +302,15 @@ class ManagerAuth:
                 return None
 
             record = pending.pop(uname)
+            try:
+                created = datetime.fromisoformat(record.get("created_at", ""))
+                expired = datetime.now(timezone.utc) - created > timedelta(hours=PENDING_USERNAME_TTL_HOURS)
+            except (TypeError, ValueError):
+                expired = True
+            if expired:
+                self.save_unlocked()
+                logger.warning(f"Expired pending authorization for '@{uname}' discarded (claimed by {user_id})")
+                return None
             manager_record = {
                 "user_id": user_id,
                 "username": uname,
@@ -399,6 +411,10 @@ class ManagerAuth:
 
     def record_audit(self, user_id: int, username: str, action: str, target_pc: str = "", details: str = ""):
         """Record critical action to rotating audit log file."""
+        with self._lock:
+            self._record_audit_unlocked(user_id, username, action, target_pc, details)
+
+    def _record_audit_unlocked(self, user_id, username, action, target_pc, details):
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "user_id": user_id,

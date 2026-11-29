@@ -392,10 +392,16 @@ netsh advfirewall firewall delete rule name="PCSentinelAgent" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelPython" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelPort" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelStream" >nul 2>&1
-netsh advfirewall firewall add rule name="PCSentinelAgent" dir=in action=allow program="%DEST_DIR%\pc-sentinel-agent.exe" enable=yes profile=any >nul 2>&1
-netsh advfirewall firewall add rule name="PCSentinelPython" dir=in action=allow program="%PY_CMD%" enable=yes profile=any >nul 2>&1
-netsh advfirewall firewall add rule name="PCSentinelPort" dir=in action=allow protocol=TCP localport=9010 enable=yes profile=any >nul 2>&1
-netsh advfirewall firewall add rule name="PCSentinelStream" dir=in action=allow protocol=TCP localport=8585 enable=yes profile=any >nul 2>&1
+netsh advfirewall firewall add rule name="PCSentinelAgent" dir=in action=allow program="%DEST_DIR%\pc-sentinel-agent.exe" enable=yes profile=private,domain >nul 2>&1
+netsh advfirewall firewall add rule name="PCSentinelPort" dir=in action=allow protocol=TCP localport=9010 enable=yes profile=private,domain >nul 2>&1
+netsh advfirewall firewall add rule name="PCSentinelStream" dir=in action=allow protocol=TCP localport=8585 enable=yes profile=private,domain >nul 2>&1
+
+:: 9b. Lock down the install folder. New folders under C:\ inherit "Authenticated Users: Modify",
+:: which would let ANY local account read agent.env (fleet secret, bot token) or rewrite agent.py
+:: (which runs elevated at logon). Keep only Administrators, SYSTEM and the installing user.
+echo [*] Restricting %DEST_DIR% permissions to Administrators, SYSTEM and %USERNAME%...
+icacls "%DEST_DIR%" /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "%USERDOMAIN%\%USERNAME%:(OI)(CI)M" /C /Q >nul 2>&1
+if !errorlevel! neq 0 echo [!] Warning: could not restrict folder permissions. agent.env may be readable by other local users.
 
 :: 10. Register Task Scheduler auto-start (Runs completely silent on user logon with battery resilience)
 echo [*] Registering auto-start background task in Windows Task Scheduler...

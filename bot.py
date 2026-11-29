@@ -14,6 +14,7 @@ import os
 import sys
 import io
 import time
+import hmac
 import html
 import json
 import math
@@ -48,7 +49,7 @@ from telegram.ext import (
 )
 
 import config
-from fleet_relay import FleetCommanderRelay
+from fleet_relay import FleetCommanderRelay, FleetCrypto, sign_lan_request
 from manager_auth import manager_auth, DEFAULT_ROLE_PERMISSIONS, PERMISSION_KEYS
 
 
@@ -146,7 +147,8 @@ def ensure_local_agent_running():
                 req = urllib.request.Request("http://127.0.0.1:9010/health")
                 sec = get_fleet_secret()
                 if sec:
-                    req.add_header("X-Agent-Secret", sec)
+                    for hk, hv in sign_lan_request(sec, "GET", b"/health").items():
+                        req.add_header(hk, hv)
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
                     if resp.status == 200:
                         logger.info("Local PC Agent is running and healthy on port 9010.")
@@ -296,16 +298,24 @@ class AgentClient:
             return False
         return self.is_relay_online()
 
-    def _headers(self) -> dict:
-        return {"X-Agent-Secret": self.secret}
+    async def _request(self, method: str, path: str, timeout: float, **kwargs) -> httpx.Response:
+        """Send a LAN request signed with an HMAC of the fleet secret (the secret never goes on the wire)."""
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            req = client.build_request(method, f"{self.base_url}{path}", **kwargs)
+            body = req.read()
+            req.headers.update(sign_lan_request(self.secret, method, req.url.raw_path, body))
+            return await client.send(req)
 
     async def _get(self, path: str, timeout: float = 15.0, **kwargs) -> httpx.Response:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            return await client.get(f"{self.base_url}{path}", headers=self._headers(), **kwargs)
+        return await self._request("GET", path, timeout, **kwargs)
 
     async def _post(self, path: str, timeout: float = 30.0, **kwargs) -> httpx.Response:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            return await client.post(f"{self.base_url}{path}", headers=self._headers(), **kwargs)
+        return await self._request("POST", path, timeout, **kwargs)
+
+    def _encrypted_rotation_payload(self, new_secret: str) -> dict:
+        import base64
+        blob = FleetCrypto(self.secret).encrypt({"new_secret": new_secret})
+        return {"enc": base64.b64encode(blob).decode("ascii")}
 
     async def health(self) -> Optional[dict]:
         # For local PC, query direct loopback in milliseconds
@@ -853,7 +863,7 @@ class AgentClient:
             except Exception as e:
                 logger.debug(f"Local agent rotate over relay note: {e}")
             try:
-                r = await self._post("/security/rotate-secret", json=payload, timeout=10.0)
+                r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret), timeout=10.0)
                 if r.status_code == 200:
                     return r.json()
             except Exception as e:
@@ -895,7 +905,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
                     return {"ok": True, "msg": f"{self.name} secret updated and agent restarting."}
             return res
 
-        r = await self._post("/security/rotate-secret", json=payload, timeout=20.0)
+        r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret), timeout=20.0)
         r.raise_for_status()
         return r.json()
 
@@ -951,6 +961,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
 unauthorized_alert_cooldown: dict[int, float] = {}
 authenticated_sessions: dict[int, float] = {}
 failed_login_attempts: dict[int, list[float]] = {}
+PIN_DAILY_FAILURE_LIMIT = 15
 
 
 def is_authorized(user_id: int) -> bool:
@@ -962,6 +973,60 @@ def is_authenticated(user_id: int) -> bool:
         return True
     expiry = authenticated_sessions.get(user_id, 0)
     return datetime.now().timestamp() < expiry
+
+
+# Callback-button -> required permission. Checked centrally in callback_router so that a
+# button can never be pressed (or forged) by a manager who lacks the capability.
+# Exact matches are checked before prefixes.
+CALLBACK_PERMISSIONS_EXACT: Dict[str, str] = {
+    "cb_desktop_snap": "can_screen",
+    "cb_shot": "can_screen",
+    "cb_screen_menu": "can_screen",
+    "cb_top": "can_screen",
+    "cb_track": "can_track",
+    "cb_power_menu": "can_power",
+    "cb_clean": "can_files",
+    "cb_clean_confirm": "can_files",
+    "cb_clip_menu": "can_files",
+    "cb_clip_read": "can_files",
+    "cb_lockdown_menu": "can_lockdown",
+}
+CALLBACK_PERMISSIONS_PREFIX: List[Tuple[str, str]] = [
+    ("cb_pwr_", "can_power"),
+    ("cb_fs_", "can_files"),
+    ("cb_cast_", "can_screen"),
+    ("cb_rec_screen_", "can_screen"),
+    ("cb_webcam", "can_webcam"),
+    ("cb_rec_webcam_", "can_webcam"),
+    ("cb_mouse_", "can_input"),
+    ("cb_desktop_", "can_input"),
+    ("cb_win_", "can_input"),
+    ("cb_media_", "can_media"),
+    ("cb_vol_", "can_media"),
+    ("cb_alarm", "can_media"),
+    ("cb_tts_", "can_media"),
+    ("cb_lockdown_", "can_lockdown"),
+]
+
+
+def required_permission_for_callback(data: str) -> Optional[str]:
+    if data in CALLBACK_PERMISSIONS_EXACT:
+        return CALLBACK_PERMISSIONS_EXACT[data]
+    for prefix, perm in CALLBACK_PERMISSIONS_PREFIX:
+        if data.startswith(prefix):
+            return perm
+    return None
+
+
+def remember_user(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    """Bind this user_data to its owner and drop a PC selection that is no longer in scope."""
+    try:
+        context.user_data["_uid"] = user_id
+        sel = context.user_data.get("selected_pc")
+        if sel and not manager_auth.can_manage_pc(user_id, sel.get("name", "")):
+            context.user_data.pop("selected_pc", None)
+    except Exception:
+        pass
 
 
 async def check_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -978,10 +1043,13 @@ async def check_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         )
         if claimed:
             logger.info(f"User {user.id} claimed pending username @{user.username}")
+            await notify_owners_of_claim(context, user, claimed)
 
     if not is_authorized(user.id):
         await notify_unauthorized_access(update, context)
         return False
+
+    remember_user(context, user.id)
 
     if not is_authenticated(user.id):
         text = (
@@ -1059,6 +1127,23 @@ async def execute_remove_manager(user_id: int, bot) -> bool:
     return removed
 
 
+async def notify_owners_of_claim(context: ContextTypes.DEFAULT_TYPE, user, record: dict) -> None:
+    """A pre-authorized @username was just claimed: tell the owner exactly which account got access."""
+    pcs = record.get("allowed_pcs", ["*"])
+    text = (
+        "🔔 <b>Manager access claimed</b>\n"
+        f"@{html.escape(user.username or '')} — {html.escape(user.full_name or '')} (ID <code>{user.id}</code>)\n"
+        f"Role: <b>{html.escape(str(record.get('role', 'manager')))}</b> · PCs: "
+        f"{'All' if '*' in pcs else html.escape(', '.join(pcs))}\n"
+        f"<i>Not who you expected? Revoke with</i> <code>/removemanager {user.id}</code>"
+    )
+    for owner_id in config.AUTHORIZED_USER_IDS:
+        try:
+            await context.bot.send_message(chat_id=owner_id, text=text, parse_mode="HTML")
+        except Exception:
+            pass
+
+
 async def notify_unauthorized_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_id = user.id if user else 0
@@ -1092,15 +1177,18 @@ async def notify_unauthorized_access(update: Update, context: ContextTypes.DEFAU
 
 def get_selected_pc(context: ContextTypes.DEFAULT_TYPE, user_id: int = 0) -> Optional[dict]:
     """Get the currently selected PC info from user session (defaults to Host PC or first available)."""
+    # user_data is per-user; the access checks record who it belongs to, so PC scoping
+    # applies even where callers don't pass user_id explicitly.
+    user_id = user_id or context.user_data.get("_uid", 0)
+    if not user_id:
+        return None
     pc = context.user_data.get("selected_pc")
     if pc:
-        if not user_id or manager_auth.can_manage_pc(user_id, pc.get("name", "")):
+        if manager_auth.can_manage_pc(user_id, pc.get("name", "")):
             return pc
         context.user_data.pop("selected_pc", None)
     fleet = load_fleet()
-    pcs = fleet.get("pcs", [])
-    if user_id:
-        pcs = manager_auth.get_allowed_pcs(user_id, pcs)
+    pcs = manager_auth.get_allowed_pcs(user_id, fleet.get("pcs", []))
     if pcs:
         host_pc = next((p for p in pcs if p.get("is_host")), pcs[0])
         context.user_data["selected_pc"] = host_pc
@@ -1843,6 +1931,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pcs = claimed.get("allowed_pcs", ["*"])
             pc_str = "All PCs (*)" if "*" in pcs else ", ".join(pcs)
             manager_auth.record_audit(user.id, user.username, "USERNAME_CLAIMED", pc_str, f"Role: {role}")
+            await notify_owners_of_claim(context, user, claimed)
             welcome = (
                 f"🎉 <b>WELCOME TO PC REMOTE SENTINEL!</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -2059,7 +2148,7 @@ async def handle_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
     invite_url = f"https://t.me/{bot_info.username}?start={token}"
     pc_str = "All PCs (*)" if "*" in allowed_pcs else ", ".join(allowed_pcs)
 
-    manager_auth.record_audit(user.id if user else 0, user.username if user else "", "INVITE_CREATED", pc_str, f"Role: {role}, Token: {token}")
+    manager_auth.record_audit(user.id if user else 0, user.username if user else "", "INVITE_CREATED", pc_str, f"Role: {role}, Token: {token[:8]}…")
 
     text = (
         f"🎟️ <b>SINGLE-USE MANAGER INVITE CREATED</b>\n"
@@ -2246,7 +2335,14 @@ async def handle_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     now = datetime.now().timestamp()
-    attempts = [t for t in failed_login_attempts.get(user.id, []) if now - t < 300]
+    # Keep 24h of failures: 5 per 5 minutes, and at most 15 per day (then a 24h lockout).
+    history = [t for t in failed_login_attempts.get(user.id, []) if now - t < 86400]
+    failed_login_attempts[user.id] = history
+    attempts = [t for t in history if now - t < 300]
+    if len(history) >= PIN_DAILY_FAILURE_LIMIT:
+        await update.effective_message.reply_text(
+            "⛔ <b>Too many failed PIN attempts today.</b> Login is locked for 24 hours.", parse_mode="HTML")
+        return
     if len(attempts) >= 5:
         await update.effective_message.reply_text("⛔ <b>Too many failed attempts.</b> Locked for 5 minutes.", parse_mode="HTML")
         return
@@ -2261,7 +2357,7 @@ async def handle_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    if pin_input == config.BOT_PIN:
+    if hmac.compare_digest(pin_input.encode("utf-8"), config.BOT_PIN.encode("utf-8")):
         authenticated_sessions[user.id] = now + (config.SESSION_TIMEOUT_MINS * 60)
         failed_login_attempts.pop(user.id, None)
         await update.effective_chat.send_message(
@@ -2273,13 +2369,26 @@ async def handle_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await show_pc_picker(update, context)
     else:
-        attempts.append(now)
-        failed_login_attempts[user.id] = attempts
-        remaining = 5 - len(attempts)
+        history.append(now)
+        failed_login_attempts[user.id] = history
+        remaining = max(0, 5 - (len(attempts) + 1))
         await update.effective_chat.send_message(
             f"❌ <b>Incorrect PIN!</b> ({remaining} attempts remaining).",
             parse_mode="HTML"
         )
+        manager_auth.record_audit(user.id, user.username or str(user.id), "PIN_FAILED", "", f"{len(history)} failures in 24h")
+        if len(history) in (5, PIN_DAILY_FAILURE_LIMIT):
+            for owner_id in config.AUTHORIZED_USER_IDS:
+                try:
+                    await context.bot.send_message(
+                        chat_id=owner_id, parse_mode="HTML",
+                        text=(f"🚨 <b>PIN brute-force warning</b>\n"
+                              f"{html.escape(user.full_name or str(user.id))} (<code>{user.id}</code>) has "
+                              f"{len(history)} failed PIN attempts in 24h."
+                              + (" Login is now locked for 24h." if len(history) >= PIN_DAILY_FAILURE_LIMIT else "")),
+                    )
+                except Exception:
+                    pass
 
 
 async def handle_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2842,6 +2951,8 @@ async def handle_windows(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """List open application windows or switch directly to a target window (/windows, /apps, /switch)."""
     if not await check_access(update, context):
         return
+    if not await check_permission(update, context, "can_input", "Virtual Desktops (/desktop)"):
+        return
     agent = await require_pc(update, context)
     if not agent:
         return
@@ -2935,17 +3046,22 @@ async def execute_cast_web_start(update: Update, context: ContextTypes.DEFAULT_T
 
     try:
         res = await agent.cast_web_start()
-        lan_url = res.get("lan_url", "")
-        public_url = res.get("public_url", "")
-        token = res.get("token", "")
+        # Users without can_input get the view-only link: the full link drives mouse & keyboard.
+        # Older agents don't return view links, so those users get no link at all (fail closed).
+        user = update.effective_user
+        full_control = bool(user) and manager_auth.has_permission(user.id, "can_input")
+        key_prefix = "" if full_control else "view_"
+        lan_url = res.get(f"{key_prefix}lan_url", "") or ""
+        public_url = res.get(f"{key_prefix}public_url", "") or ""
+        token = res.get(f"{key_prefix}token", "") or ""
 
         # If Cloudflare tunnel handshake is still in progress, poll for up to 8s
         if not public_url:
             for _ in range(5):
                 await asyncio.sleep(1.5)
                 st = await agent.cast_status()
-                if st.get("public_url"):
-                    public_url = st.get("public_url")
+                if st.get(f"{key_prefix}public_url"):
+                    public_url = st.get(f"{key_prefix}public_url")
                     break
 
         url_section = ""
@@ -3000,6 +3116,8 @@ async def execute_cast_web_start(update: Update, context: ContextTypes.DEFAULT_T
 
 async def execute_cast_radar_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
+        return
+    if not await check_permission(update, context, "can_screen", "Live Screen Cast"):
         return
     agent = await require_pc(update, context)
     if not agent:
@@ -3286,6 +3404,8 @@ async def handle_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_kill(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
         return
+    if not await check_permission(update, context, "can_screen", "Process List (/top)"):
+        return
     agent = await require_pc(update, context)
     if not agent:
         return
@@ -3303,14 +3423,24 @@ async def handle_kill(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
         return
+    if not await check_permission(update, context, "can_power", "Process Termination (/kill)"):
+        return
     agent = await require_pc(update, context)
     if not agent:
         return
     if not context.args:
         await update.message.reply_text("Usage: <code>/open https://youtube.com</code>", parse_mode="HTML")
         return
+    target = context.args[0]
+    is_web_url = target.lower().startswith(("http://", "https://"))
+    if is_web_url:
+        if not await check_permission(update, context, "can_input", "Open URL (/open)"):
+            return
+    elif not await check_permission(update, context, "can_terminal", "Launch Program/File (/open)"):
+        return
+    user = update.effective_user
+    manager_auth.record_audit(user.id, user.username or str(user.id), "OPEN_TARGET", pc_label(context), target[:100])
     try:
-        target = context.args[0]
         result = await agent.open_target(target)
         if result.get("success"):
             await update.message.reply_text(f"🌐 Opened on {html.escape(pc_label(context))}: <code>{html.escape(target)}</code>", parse_mode="HTML")
@@ -3460,6 +3590,8 @@ async def handle_clip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_getclip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
         return
+    if not await check_permission(update, context, "can_input", "Set Clipboard (/clip)"):
+        return
     agent = await require_pc(update, context)
     if not agent:
         return
@@ -3473,6 +3605,8 @@ async def handle_getclip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_clean(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
+        return
+    if not await check_permission(update, context, "can_files", "Read Clipboard (/getclip)"):
         return
     agent = await require_pc(update, context)
     if not agent:
@@ -3644,6 +3778,8 @@ async def handle_stopalarm(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_cancelalarm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
+        return
+    if not await check_permission(update, context, "can_media", "Stop Alarm"):
         return
     agent = await require_pc(update, context)
     if not agent:
@@ -4309,14 +4445,25 @@ async def handle_update_all_fleet(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_user.id):
-        return
-    agent = await require_pc(update, context)
-    if not agent:
+    if not await check_access(update, context):
         return
     doc = update.message.document
     if not doc:
         return
+    caption_raw = (update.message.caption or "").lower().strip()
+    is_ota = "/update" in caption_raw or caption_raw == "update"
+    if is_ota:
+        # Pushing agent code is remote code execution on the PC: owner only, like /update_agent.
+        if not await check_owner_only(update, context, "OTA Agent Update (file upload)"):
+            return
+    elif not await check_permission(update, context, "can_files", "Upload File to PC"):
+        return
+    agent = await require_pc(update, context)
+    if not agent:
+        return
+    user = update.effective_user
+    manager_auth.record_audit(user.id, user.username or str(user.id), "OTA_UPLOAD" if is_ota else "FILE_UPLOAD",
+                              pc_label(context), (doc.file_name or "file.bin")[:100])
 
     file_obj = await context.bot.get_file(doc.file_id)
     file_bytes = await file_obj.download_as_bytearray()
@@ -4375,7 +4522,9 @@ async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_incoming_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_user.id):
+    if not await check_access(update, context):
+        return
+    if not await check_permission(update, context, "can_media", "Play Voice on PC"):
         return
     agent = await require_pc(update, context)
     if not agent:
@@ -4406,7 +4555,7 @@ async def handle_incoming_voice(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def handle_incoming_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_authorized(update.effective_user.id):
+    if not await check_access(update, context):
         return
     text = update.message.text
     if not text:
@@ -4414,6 +4563,9 @@ async def handle_incoming_text(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # ── Check for Pending PC Rename ──
     rename_target = context.user_data.get("awaiting_pc_rename")
+    if rename_target and not manager_auth.is_owner(update.effective_user.id):
+        context.user_data.pop("awaiting_pc_rename", None)
+        rename_target = None
     if rename_target:
         new_label = text.strip()
         if new_label.lower() in ("/cancel", "cancel"):
@@ -4455,6 +4607,8 @@ async def handle_incoming_text(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text(f"❌ PC '<code>{html.escape(rename_target)}</code>' was not found in fleet.", parse_mode="HTML")
             return
 
+    if not await check_permission(update, context, "can_media", "Text-to-Speech (chat message)"):
+        return
     agent = get_agent(context)
     if not agent:
         return
@@ -4678,11 +4832,24 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     if not is_authorized(query.from_user.id):
-        await query.message.reply_text("⛔ Unauthorized.")
+        await notify_unauthorized_access(update, context)
         return
 
-    # Allow fleet picker without PIN (but not PC commands)
-    data = query.data
+    remember_user(context, query.from_user.id)
+    data = query.data or ""
+
+    if config.BOT_PIN and not is_authenticated(query.from_user.id):
+        # Allow fleet navigation even when locked (but not PC commands or admin actions)
+        if data not in ("fleet_picker", "fleet_refresh", "cb_net_ping") and not data.startswith("pc_select_"):
+            await query.answer("🔒 Locked. Send /login <PIN>", show_alert=True)
+            return
+
+    required_perm = required_permission_for_callback(data)
+    if required_perm and not manager_auth.has_permission(query.from_user.id, required_perm):
+        await query.answer(f"⛔ Denied: requires {required_perm}", show_alert=True)
+        u = query.from_user
+        manager_auth.record_audit(u.id, u.username or str(u.id), "PERMISSION_DENIED", "", f"{required_perm} for button {data[:40]}")
+        return
 
     if data == "cb_net_ping":
         await handle_net(update, context)
@@ -4695,12 +4862,6 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.args = ["confirm"]
         await handle_rotate_secret(update, context)
         return
-
-    if config.BOT_PIN and not is_authenticated(query.from_user.id):
-        # Allow fleet navigation even when locked
-        if data not in ("fleet_picker", "fleet_refresh", "fleet_overview", "fleet_rename_menu") and not data.startswith("pc_select_") and not data.startswith("cb_rename_pick_"):
-            await query.answer("🔒 Locked. Send /login <PIN>", show_alert=True)
-            return
 
     # ── Manager Delegation Callbacks ──────────────────────────────
     if data == "cb_mgr_list":

@@ -52,13 +52,36 @@ PC Remote Sentinel implements defense-in-depth security mechanisms:
 - Authorized owners receive an immediate notification alert containing the intruder's numeric Telegram ID, username, and attempted action.
 - Built-in cooldown timers prevent notification flooding.
 
-### 3. Credential & Secret Protection
-- Terminal command execution via `/cmd` strictly blocks inspection of `.env`, `deploy_config.env`, and credential files.
-- Telegram Bot API tokens are masked automatically from terminal stdout, stderr, and logs.
+### 3. Signed LAN Requests
+- The direct LAN API (port 9010) is plain HTTP, so the fleet secret is **never sent over it**. Every bot→agent request carries an HMAC-SHA256 signature over method, path, query, body hash, timestamp and a one-time nonce. Tampered, replayed or stale (>120 s) requests are rejected.
+- Secret rotation over the LAN sends the new secret AES-GCM encrypted with the current one.
+- The legacy `X-Agent-Secret` header is only honoured from loopback (`127.0.0.1`) during upgrades, or everywhere if you explicitly set `ALLOW_LEGACY_LAN_AUTH=true` (not recommended).
+- The installer only opens ports 9010/8585 on **Private/Domain** firewall profiles, never Public Wi-Fi.
 
-### 4. Path Traversal & Isolation
-- Incoming file drops are restricted to the local `downloads/` directory with strict basename sanitization.
-- Remote file fetching (`/get`) blacklists sensitive system, SSH, registry, SAM, and git configuration files (`.env`, `id_rsa`, `sam`, `.git`, etc.).
+### 4. Role-Based Access Control
+- Every button and command is checked against the manager's permission (`can_power`, `can_files`, `can_terminal`, ...). Button permissions are enforced centrally, so a hidden or forged button cannot bypass them.
+- Plain chat messages (text-to-speech), voice notes and file uploads go through the same PIN and permission checks as commands.
+- OTA agent code updates (button or file caption `update`) are **owner-only**.
+- `/open` on anything other than an `http(s)://` URL launches a program, so it requires `can_terminal`.
+- **Treat `can_terminal` as full control of the PC.** `/cmd` runs any shell command; its small keyword blocklist is a speed bump against accidents, not a security boundary.
+- Live-cast links for managers without `can_input` are view-only: input, window and desktop control return 403.
+- `@username` pre-authorizations expire after 72 hours (usernames can be re-registered by someone else), and the owner is alerted whenever one is claimed.
+- PIN login: 5 attempts per 5 minutes and 15 per 24 hours, with an owner alert at 5 and 15 failures.
 
-### 5. Hardware Concurrency Protection
+### 5. Installation Hardening
+- `C:\PCSentinel` is restricted to Administrators, SYSTEM and the installing user. By default, new folders under `C:\` let *every* local account modify them, which would expose `agent.env` and allow rewriting `agent.py` (which runs elevated at logon).
+- The network deployer (`deploy_network.bat`) only serves the installer allowlist, behind a random per-run URL token. It never serves `.env`, `fleet.json` or `managers.json`.
+- Agent logs no longer include local variable dumps (`diagnose=False`), so secrets do not leak into `agent.log` on errors.
+
+### 6. Cloud Relay Transport
+- MQTT TLS certificates are verified by default. If a (private) broker presents an untrusted certificate, the agent falls back to unverified TLS so OTA updates can never strand a PC; payloads remain AES-GCM encrypted and replay-protected either way. Set `MQTT_TLS_STRICT=true` to refuse untrusted brokers, or `MQTT_TLS_INSECURE=true` to skip verification.
+- Relay status messages with spoofed or wildcard PC names (`/ + #`) are ignored.
+
+### 7. Hardware Concurrency Protection
 - Camera and screen recording routines utilize mutex locking to prevent hardware race conditions or device driver crashes.
+
+### Known Limitations
+- **One shared fleet secret.** Every agent holds the same `FLEET_SECRET`, so whoever controls any one enrolled PC (or reads its `agent.env`) can command the others. Only enroll machines you trust as much as the bot itself.
+- **Agents hold the bot token** (for direct media upload). An agent compromise therefore also exposes the Telegram bot token.
+- LAN responses (screenshots, command output) are signed-request but not encrypted. Prefer the cloud relay on untrusted networks.
+- `deploy_network.bat` serves `deploy_config.env` (fleet secret + bot token) over plain HTTP to anyone holding the one-liner URL. Run it only on networks you trust, and stop it when you are done.

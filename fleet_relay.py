@@ -10,6 +10,7 @@ import ssl
 import json
 import time
 import uuid
+import hmac
 import socket
 import asyncio
 import hashlib
@@ -64,6 +65,159 @@ def generate_fleet_secret() -> str:
 
 def allow_insecure_secret() -> bool:
     return os.getenv("ALLOW_INSECURE_DEFAULT_SECRET", "").strip().lower() in ("1", "true", "yes")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#   LAN REQUEST SIGNING (bot -> agent direct HTTP)
+# ═══════════════════════════════════════════════════════════════════════
+#
+# The LAN API is plain HTTP. Sending the fleet secret itself in a header
+# (the old X-Agent-Secret scheme) hands it to anyone sniffing the Wi-Fi, and
+# to whatever host owns a PC's last-known IP on a foreign network. Instead the
+# bot signs each request with an HMAC key derived from the secret. The secret
+# never leaves the machine, the body cannot be altered in transit, and a
+# timestamp + one-time nonce stop replays.
+
+LAN_AUTH_MAX_SKEW_SECONDS = 120
+LAN_HEADER_TS = "X-Sentinel-Ts"
+LAN_HEADER_NONCE = "X-Sentinel-Nonce"
+LAN_HEADER_SIG = "X-Sentinel-Sig"
+
+
+def _lan_auth_key(secret: str) -> bytes:
+    return hmac.new(
+        hashlib.sha256((secret or "").encode("utf-8")).digest(),
+        b"sentinel-lan-auth-v1",
+        hashlib.sha256,
+    ).digest()
+
+
+def _lan_message(method: str, raw_target: bytes, ts: str, nonce: str, body: bytes) -> bytes:
+    return b"\n".join([
+        method.upper().encode("ascii"),
+        raw_target,
+        ts.encode("ascii"),
+        nonce.encode("ascii"),
+        hashlib.sha256(body or b"").hexdigest().encode("ascii"),
+    ])
+
+
+def sign_lan_request(secret: str, method: str, raw_target: bytes, body: bytes = b"",
+                     ts: Optional[float] = None, nonce: Optional[str] = None) -> Dict[str, str]:
+    """Return auth headers for one LAN request. ``raw_target`` is the encoded path + '?query'."""
+    import secrets as _secrets
+    ts_s = str(int(ts if ts is not None else time.time()))
+    nonce = nonce or _secrets.token_hex(12)
+    sig = hmac.new(_lan_auth_key(secret), _lan_message(method, raw_target, ts_s, nonce, body), hashlib.sha256).hexdigest()
+    return {LAN_HEADER_TS: ts_s, LAN_HEADER_NONCE: nonce, LAN_HEADER_SIG: sig}
+
+
+class LanAuthVerifier:
+    """Agent-side verifier for signed LAN requests (with nonce replay cache)."""
+
+    def __init__(self, max_skew: float = LAN_AUTH_MAX_SKEW_SECONDS):
+        self.max_skew = max_skew
+        self._nonces: Dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def verify(self, secret: str, method: str, raw_target: bytes, body: bytes,
+               headers: Dict[str, str], now: Optional[float] = None) -> tuple:
+        now = now if now is not None else time.time()
+        ts_s = headers.get(LAN_HEADER_TS.lower(), "")
+        nonce = headers.get(LAN_HEADER_NONCE.lower(), "")
+        sig = headers.get(LAN_HEADER_SIG.lower(), "")
+        if not (secret and ts_s and nonce and sig):
+            return False, "missing signature"
+        if not ts_s.isdigit() or len(nonce) > 64:
+            return False, "malformed signature"
+        if abs(now - int(ts_s)) > self.max_skew:
+            return False, "stale request (check PC clocks)"
+        expected = hmac.new(_lan_auth_key(secret), _lan_message(method, raw_target, ts_s, nonce, body), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return False, "bad signature"
+        with self._lock:
+            for k in [k for k, t in self._nonces.items() if now - t > self.max_skew * 2]:
+                self._nonces.pop(k, None)
+            if nonce in self._nonces:
+                return False, "replayed request"
+            self._nonces[nonce] = now
+        return True, "ok"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#   MQTT TLS
+# ═══════════════════════════════════════════════════════════════════════
+
+def tls_insecure_requested() -> bool:
+    return os.getenv("MQTT_TLS_INSECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def tls_strict_requested() -> bool:
+    return os.getenv("MQTT_TLS_STRICT", "").strip().lower() in ("1", "true", "yes")
+
+
+def broker_cert_is_untrusted(host: str, port: int, timeout: float = 6.0) -> bool:
+    """
+    True only when the broker is reachable but its certificate fails verification
+    (self-signed private broker). Network errors return False: we cannot tell, so
+    we keep verifying.
+    """
+    try:
+        ctx = ssl.create_default_context(cafile=_ca_bundle())
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host):
+                return False
+    except ssl.SSLCertVerificationError:
+        return True
+    except Exception:
+        return False
+
+
+def _ca_bundle() -> Optional[str]:
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:
+        return None
+
+
+def configure_mqtt_tls(client, verify: bool) -> None:
+    if verify:
+        client.tls_set(ca_certs=_ca_bundle(), cert_reqs=ssl.CERT_REQUIRED)
+        client.tls_insecure_set(False)
+    else:
+        client.tls_set(cert_reqs=ssl.CERT_NONE)
+        client.tls_insecure_set(True)
+
+
+def decide_tls_verify(broker: str, port: int) -> bool:
+    """
+    Verify the broker certificate by default. Fall back to unverified TLS only for
+    a broker whose certificate is untrusted (e.g. a self-signed private broker),
+    so a fleet-wide OTA update can never strand agents. Payloads stay AES-GCM
+    encrypted and replay-protected either way; TLS verification adds metadata
+    privacy and MITM resistance on top.
+    """
+    if tls_insecure_requested():
+        return False
+    if tls_strict_requested():
+        return True
+    if broker_cert_is_untrusted(broker, port):
+        logger.warning(
+            f"MQTT broker {broker}:{port} presented an untrusted TLS certificate. Falling back to "
+            "unverified TLS (payloads remain end-to-end encrypted). Set MQTT_TLS_STRICT=true to refuse instead."
+        )
+        return False
+    return True
+
+
+def is_valid_pc_name(name: Any) -> bool:
+    """PC names become MQTT topic levels and fleet.json keys: no wildcards, slashes or control chars."""
+    return (
+        isinstance(name, str)
+        and 0 < len(name) <= 64
+        and not any(c in "/+#\\" or ord(c) < 32 for c in name)
+    )
 
 
 class ReplayGuard:
@@ -220,6 +374,7 @@ class FleetAgentRelay:
         self.is_connected = False
         self._running = False
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self.tls_verify = True
 
         # Topics
         prefix = f"sentinel/{self.crypto.fleet_id}"
@@ -231,12 +386,21 @@ class FleetAgentRelay:
     def start(self):
         """Start the agent relay client in a background thread."""
         self._running = True
-        client_id = f"sentinel_agent_{self.pc_name}_{uuid.uuid4().hex[:6]}"
+        if self.use_tls:
+            self.tls_verify = decide_tls_verify(self.broker, self.port)
+        self._connect_client()
+
+        # Start background heartbeat
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_worker, daemon=True)
+        self._heartbeat_thread.start()
+
+    def _connect_client(self):
+        # Random client id: the broker is public, so don't publish the PC name in it.
+        client_id = f"sentinel_{uuid.uuid4().hex[:12]}"
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id)
 
         if self.use_tls:
-            self.client.tls_set(cert_reqs=ssl.CERT_NONE)
-            self.client.tls_insecure_set(True)
+            configure_mqtt_tls(self.client, self.tls_verify)
 
         # LWT: If agent disconnects abruptly, broker sets status to offline
         offline_payload = self.crypto.encrypt({
@@ -252,15 +416,11 @@ class FleetAgentRelay:
         self.client.reconnect_delay_set(min_delay=2, max_delay=30)
 
         try:
-            logger.info(f"Connecting Fleet Relay to {self.broker}:{self.port} (TLS={self.use_tls})...")
+            logger.info(f"Connecting Fleet Relay to {self.broker}:{self.port} (TLS={self.use_tls}, verify={self.tls_verify})...")
             self.client.connect_async(self.broker, self.port, keepalive=60)
             self.client.loop_start()
         except Exception as e:
             logger.error(f"Relay connect error: {e}")
-
-        # Start background heartbeat
-        self._heartbeat_thread = threading.Thread(target=self._heartbeat_worker, daemon=True)
-        self._heartbeat_thread.start()
 
     def stop(self):
         """Clean shutdown of relay."""
@@ -395,11 +555,22 @@ class FleetAgentRelay:
                     pass
             else:
                 discon_cycles += 1
+                # A private broker may have switched to a self-signed cert: re-check before we strand the PC.
+                if (discon_cycles % 6 == 0 and self.use_tls and self.tls_verify
+                        and not tls_strict_requested() and broker_cert_is_untrusted(self.broker, self.port)):
+                    logger.warning("Broker certificate is untrusted; reconnecting with unverified TLS.")
+                    self.tls_verify = False
+                    try:
+                        self.client.loop_stop()
+                        self.client.disconnect()
+                    except Exception:
+                        pass
+                    self._connect_client()
+                    continue
                 if discon_cycles >= 2:
                     try:
                         logger.info("Fleet Relay connection inactive. Proactively triggering reconnect...")
                         self.client.reconnect()
-                        discon_cycles = 0
                     except Exception as rec_err:
                         logger.debug(f"Proactive reconnect notice: {rec_err}")
 
@@ -444,12 +615,11 @@ class FleetCommanderRelay:
     def start(self, loop: asyncio.AbstractEventLoop):
         """Start commander MQTT listener."""
         self._loop = loop
-        client_id = f"sentinel_commander_{uuid.uuid4().hex[:6]}"
+        client_id = f"sentinel_{uuid.uuid4().hex[:12]}"
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id)
 
         if self.use_tls:
-            self.client.tls_set(cert_reqs=ssl.CERT_NONE)
-            self.client.tls_insecure_set(True)
+            configure_mqtt_tls(self.client, decide_tls_verify(self.broker, self.port))
 
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
@@ -496,6 +666,9 @@ class FleetCommanderRelay:
             topic = msg.topic
             if "/status/" in topic:
                 pc_name = data.get("pc_name") or topic.split("/")[-1]
+                if not is_valid_pc_name(pc_name) or pc_name != topic.split("/")[-1]:
+                    logger.warning(f"Ignoring status with invalid/mismatched PC name: {str(pc_name)[:80]!r}")
+                    return
                 data["last_seen"] = time.time()
                 is_new = pc_name not in self.pcs
                 was_offline = (self.pcs.get(pc_name, {}).get("status") == "offline") if not is_new else False

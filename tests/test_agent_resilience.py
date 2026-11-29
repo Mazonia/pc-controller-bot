@@ -1,3 +1,4 @@
+from tests.conftest import signed_client
 import io
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -117,7 +118,7 @@ def test_api_play_audio(tmp_path):
     from fastapi.testclient import TestClient
     from agent import app
 
-    client = TestClient(app, headers={"X-Agent-Secret": agent.AGENT_SECRET or agent.FLEET_SECRET})
+    client = signed_client(app)
     with patch("agent.DOWNLOADS_DIR", tmp_path):
         with patch("agent.SystemController.play_audio_file", return_value=(True, "Audio played")):
             files = {"file": ("voice_test.ogg", b"fake_voice_data", "audio/ogg")}

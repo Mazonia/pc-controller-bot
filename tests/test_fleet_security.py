@@ -1,3 +1,4 @@
+from tests.conftest import signed_client
 """Security tests: replay protection, weak-secret quarantine, LAN auth and secret rotation."""
 
 import time
@@ -145,7 +146,7 @@ def test_lan_api_requires_secret_even_when_agent_secret_unset():
     client = TestClient(agent.app)
     assert client.get("/status").status_code == 403
     assert client.post("/cmd", json={"command": "whoami"}).status_code == 403
-    good = TestClient(agent.app, headers={"X-Agent-Secret": agent.AGENT_SECRET or agent.FLEET_SECRET})
+    good = signed_client(agent.app)
     assert good.get("/health").status_code == 200
 
 
@@ -154,7 +155,7 @@ def test_lan_api_quarantine_with_weak_secret(monkeypatch):
     monkeypatch.setattr(agent, "FLEET_SECRET", LEGACY_DEFAULT_SECRET)
     monkeypatch.setattr(agent, "AGENT_SECRET", "")
     monkeypatch.setenv("ALLOW_INSECURE_DEFAULT_SECRET", "")
-    client = TestClient(agent.app, headers={"X-Agent-Secret": LEGACY_DEFAULT_SECRET})
+    client = signed_client(agent.app, LEGACY_DEFAULT_SECRET)
     assert client.post("/cmd", json={"command": "whoami"}).status_code == 423
     assert client.get("/health").status_code == 200
 
