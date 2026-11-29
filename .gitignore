@@ -17,3 +17,5 @@ audit_log.json
 backup_updates/
 update_staging/
 manifest.json
+alerts.json
+schedules.json

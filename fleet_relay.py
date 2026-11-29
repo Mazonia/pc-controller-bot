@@ -47,7 +47,7 @@ MIN_SECRET_LENGTH = 16
 
 # Commands an agent still accepts while running on a weak secret ("quarantine"),
 # so the owner can rotate the secret remotely instead of losing the machine.
-QUARANTINE_ALLOWED_COMMANDS = {"health", "status", "ping", "rotate_fleet_secret"}
+QUARANTINE_ALLOWED_COMMANDS = {"health", "status", "ping", "rotate_fleet_secret", "pc_key_exchange", "pc_key_commit"}
 
 MAX_COMMAND_AGE_SECONDS = 300      # reject commands older/newer than this (clock skew tolerance)
 REPLAY_CACHE_SECONDS = 900
@@ -258,10 +258,62 @@ class ReplayGuard:
         return True, "ok"
 
 
-class FleetCrypto:
-    """AES-256-GCM encryption/decryption using shared FLEET_SECRET."""
+def derive_fleet_id(secret: str) -> str:
+    """Topic namespace derived from a secret (legacy fleets) — 12 hex chars."""
+    return hashlib.sha256(((secret or "").strip() + "_fleet_salt").encode("utf-8")).hexdigest()[:12]
 
-    def __init__(self, secret: str):
+
+def is_valid_fleet_id(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 12 and all(c in "0123456789abcdef" for c in value)
+
+
+def generate_pc_key() -> str:
+    """A fresh random per-PC key. Each agent only ever holds its own."""
+    import secrets as _secrets
+    return _secrets.token_urlsafe(32)
+
+
+# Per-PC keys are agreed with X25519 so the key itself never crosses the broker.
+# Issuing it encrypted under the shared secret would let anyone holding that
+# secret read the new key off the public broker.
+
+def x25519_keypair() -> tuple:
+    """Return (private_key, public_key_b64)."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    priv = X25519PrivateKey.generate()
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return priv, base64.b64encode(pub).decode("ascii")
+
+
+def derive_exchanged_pc_key(priv, peer_pub_b64: str, pc_name: str, fleet_id: str) -> str:
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives import hashes
+    peer = X25519PublicKey.from_public_bytes(base64.b64decode(peer_pub_b64))
+    shared = priv.exchange(peer)
+    info = f"sentinel-pc-key-v1|{fleet_id}|{pc_name}".encode("utf-8")
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(shared)
+    return base64.urlsafe_b64encode(key).rstrip(b"=").decode("ascii")
+
+
+def pc_key_commit_proof(pc_key: str) -> str:
+    """Proof that the committer knows the exchanged key (only the bot and the agent do)."""
+    return hmac.new(pc_key.encode("utf-8"), b"sentinel-pc-key-commit", hashlib.sha256).hexdigest()
+
+
+class FleetCrypto:
+    """
+    AES-256-GCM encryption/decryption with a fleet secret or a per-PC key.
+
+    ``fleet_id`` pins the MQTT topic namespace. Per-PC keys can't derive it
+    (every PC has a different key), so it is passed explicitly once a fleet
+    uses per-PC keys.
+    """
+
+    def __init__(self, secret: str, fleet_id: Optional[str] = None):
         secret = (secret or "").strip()
         if not secret:
             # Kept only so legacy fleets keep talking; such agents run in quarantine.
@@ -270,7 +322,7 @@ class FleetCrypto:
         self.is_weak = is_weak_secret(secret)
         self.key = hashlib.sha256(secret.encode("utf-8")).digest()
         self.aesgcm = AESGCM(self.key)
-        self.fleet_id = hashlib.sha256((secret + "_fleet_salt").encode("utf-8")).hexdigest()[:12]
+        self.fleet_id = fleet_id if is_valid_fleet_id(fleet_id) else derive_fleet_id(secret)
 
     def encrypt(self, payload: dict) -> bytes:
         """Encrypt JSON dict with a random 12-byte nonce."""
@@ -334,7 +386,32 @@ def get_network_info() -> Dict[str, str]:
     if net_type == "Unknown":
         net_type = f"LAN ({lan_ip})"
 
-    return {"ip": lan_ip, "type": net_type}
+    mac, broadcast = get_interface_mac_and_broadcast(lan_ip)
+    return {"ip": lan_ip, "type": net_type, "mac": mac, "broadcast": broadcast}
+
+
+def get_interface_mac_and_broadcast(lan_ip: str) -> tuple:
+    """MAC address and IPv4 broadcast address of the interface that owns ``lan_ip``."""
+    mac, broadcast = "", ""
+    try:
+        if not psutil:
+            return mac, broadcast
+        af_link = getattr(psutil, "AF_LINK", -1)
+        for _name, addrs in psutil.net_if_addrs().items():
+            if not any(a.family == socket.AF_INET and a.address == lan_ip for a in addrs):
+                continue
+            for a in addrs:
+                if a.family == af_link and a.address:
+                    mac = a.address.replace("-", ":").upper()
+                elif a.family == socket.AF_INET and a.address == lan_ip:
+                    broadcast = a.broadcast or ""
+                    if not broadcast and a.netmask:
+                        import ipaddress
+                        broadcast = str(ipaddress.IPv4Network(f"{lan_ip}/{a.netmask}", strict=False).broadcast_address)
+            break
+    except Exception:
+        pass
+    return mac, broadcast
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -355,9 +432,12 @@ class FleetAgentRelay:
         port: int = 8883,
         use_tls: bool = True,
         command_handler: Optional[Callable[[dict], Any]] = None,
+        fleet_id: Optional[str] = None,
+        extra_status: Optional[Callable[[], dict]] = None,
     ):
         self.pc_name = pc_name
-        self.crypto = FleetCrypto(secret)
+        self.crypto = FleetCrypto(secret, fleet_id)
+        self.extra_status = extra_status
         self.broker = broker
         self.port = port
         self.use_tls = use_tls
@@ -530,17 +610,24 @@ class FleetAgentRelay:
         if not self.client or not self.is_connected:
             return
         net = get_network_info()
-        payload = self.crypto.encrypt({
+        data = {
             "status": status,
             "pc_name": self.pc_name,
             "hostname": socket.gethostname(),
             "ip": net["ip"],
             "network": net["type"],
+            "mac": net.get("mac", ""),
+            "broadcast": net.get("broadcast", ""),
             "cpu": psutil.cpu_percent(interval=None) if psutil else 0.0,
             "ram": psutil.virtual_memory().percent if psutil else 0.0,
             "timestamp": datetime.now().isoformat(),
-        })
-        self.client.publish(self.topic_status, payload, qos=1, retain=True)
+        }
+        if self.extra_status:
+            try:
+                data.update(self.extra_status() or {})
+            except Exception as e:
+                logger.debug(f"extra status provider failed: {e}")
+        self.client.publish(self.topic_status, self.crypto.encrypt(data), qos=1, retain=True)
 
     def _heartbeat_worker(self):
         """Periodic telemetry heartbeat every 20 seconds with proactive auto-reconnect."""
@@ -593,8 +680,25 @@ class FleetCommanderRelay:
         use_tls: bool = True,
         on_alert_callback: Optional[Callable[[dict], None]] = None,
         on_status_callback: Optional[Callable[[str, dict, bool], None]] = None,
+        fleet_id: Optional[str] = None,
+        pc_keys: Optional[Dict[str, str]] = None,
+        pending_pc_keys: Optional[Dict[str, str]] = None,
+        on_key_confirmed: Optional[Callable[[str], None]] = None,
+        on_legacy_status: Optional[Callable[[str, dict], None]] = None,
     ):
-        self.crypto = FleetCrypto(secret)
+        # self.crypto = shared/enrollment secret, used for PCs without their own key.
+        self.crypto = FleetCrypto(secret, fleet_id)
+        self.fleet_id = self.crypto.fleet_id
+        self._pc_crypto: Dict[str, FleetCrypto] = {}
+        self._pending_crypto: Dict[str, FleetCrypto] = {}
+        for name, key in (pc_keys or {}).items():
+            if key:
+                self._pc_crypto[name] = FleetCrypto(key, self.fleet_id)
+        for name, key in (pending_pc_keys or {}).items():
+            if key:
+                self._pending_crypto[name] = FleetCrypto(key, self.fleet_id)
+        self.on_key_confirmed = on_key_confirmed
+        self.on_legacy_status = on_legacy_status
         self.broker = broker
         self.port = port
         self.use_tls = use_tls
@@ -604,6 +708,7 @@ class FleetCommanderRelay:
         self.is_connected = False
         self.pcs: Dict[str, dict] = {}  # pc_name -> {status, ip, network, last_seen, ...}
         self._pending_requests: Dict[str, asyncio.Future] = {}
+        self._pending_targets: Dict[str, str] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         prefix = f"sentinel/{self.crypto.fleet_id}"
@@ -657,13 +762,75 @@ class FleetCommanderRelay:
         self.is_connected = False
         logger.warning(f"Commander Relay disconnected (rc={rc}). Will auto-reconnect...")
 
+    # ── per-PC key management ──
+    def has_pc_key(self, pc_name: str) -> bool:
+        return pc_name in self._pc_crypto
+
+    def set_pending_pc_key(self, pc_name: str, key: str) -> None:
+        """Key sent to an agent but not yet confirmed (the agent may switch before we hear back)."""
+        self._pending_crypto[pc_name] = FleetCrypto(key, self.fleet_id)
+
+    def confirm_pc_key(self, pc_name: str) -> None:
+        pending = self._pending_crypto.pop(pc_name, None)
+        if pending:
+            self._pc_crypto[pc_name] = pending
+            if self.on_key_confirmed:
+                try:
+                    self.on_key_confirmed(pc_name)
+                except Exception as e:
+                    logger.error(f"on_key_confirmed error: {e}")
+
+    def drop_pending_pc_key(self, pc_name: str) -> None:
+        self._pending_crypto.pop(pc_name, None)
+
+    def crypto_for(self, pc_name: str, use_legacy: bool = False) -> FleetCrypto:
+        if not use_legacy and pc_name in self._pc_crypto:
+            return self._pc_crypto[pc_name]
+        return self.crypto
+
+    def _decrypt_from(self, pc_name: str, payload: bytes, topic: str) -> Optional[dict]:
+        """
+        Decrypt a message published on a PC's topic. A PC that has its own key is
+        ONLY trusted under that key: another agent (or anyone holding the shared
+        enrollment secret) cannot impersonate it.
+        """
+        pending = self._pending_crypto.get(pc_name)
+        if pending:
+            data = pending.decrypt(payload)
+            if data is not None:
+                logger.info(f"Per-PC key confirmed for {pc_name}")
+                self.confirm_pc_key(pc_name)
+                return data
+        own = self._pc_crypto.get(pc_name)
+        if own:
+            data = own.decrypt(payload)
+            if data is not None:
+                return data
+            legacy = self.crypto.decrypt(payload)
+            if legacy is not None and "/status/" in topic and legacy.get("status") == "online" and self.on_legacy_status:
+                self._run_callback(self.on_legacy_status, pc_name, legacy)
+            return None
+        return self.crypto.decrypt(payload)
+
+    def _run_callback(self, cb, *args):
+        try:
+            if self._loop:
+                self._loop.call_soon_threadsafe(cb, *args)
+            else:
+                cb(*args)
+        except Exception as e:
+            logger.error(f"Relay callback error: {e}")
+
     def _on_message(self, client, userdata, msg):
         try:
-            data = self.crypto.decrypt(msg.payload)
+            topic = msg.topic
+            topic_pc = topic.split("/")[-1]
+            if not is_valid_pc_name(topic_pc):
+                return
+            data = self._decrypt_from(topic_pc, msg.payload, topic)
             if not data:
                 return
 
-            topic = msg.topic
             if "/status/" in topic:
                 pc_name = data.get("pc_name") or topic.split("/")[-1]
                 if not is_valid_pc_name(pc_name) or pc_name != topic.split("/")[-1]:
@@ -672,6 +839,7 @@ class FleetCommanderRelay:
                 data["last_seen"] = time.time()
                 is_new = pc_name not in self.pcs
                 was_offline = (self.pcs.get(pc_name, {}).get("status") == "offline") if not is_new else False
+                data["key_mode"] = "pc" if pc_name in self._pc_crypto else "shared"
                 self.pcs[pc_name] = data
                 logger.debug(f"Fleet PC status update: {pc_name} -> {data.get('status')} ({data.get('network')})")
                 if self.on_status_callback and (is_new or was_offline) and data.get("status") == "online":
@@ -685,7 +853,8 @@ class FleetCommanderRelay:
 
             elif "/resp/" in topic:
                 req_id = data.get("id")
-                if req_id and req_id in self._pending_requests:
+                if req_id and req_id in self._pending_requests and self._pending_targets.get(req_id) == topic_pc:
+                    self._pending_targets.pop(req_id, None)
                     future = self._pending_requests.pop(req_id)
                     if self._loop and not future.done():
                         self._loop.call_soon_threadsafe(future.set_result, data)
@@ -702,7 +871,8 @@ class FleetCommanderRelay:
             logger.error(f"Commander on_message error: {e}")
 
     async def send_command(
-        self, pc_name: str, cmd: str, params: Optional[dict] = None, timeout: float = 30.0, retries: int = 1
+        self, pc_name: str, cmd: str, params: Optional[dict] = None, timeout: float = 30.0, retries: int = 1,
+        use_legacy: bool = False,
     ) -> dict:
         """
         Send encrypted command to a PC and await response.
@@ -738,7 +908,8 @@ class FleetCommanderRelay:
 
             future = self._loop.create_future()
             self._pending_requests[req_id] = future
-            raw_payload = self.crypto.encrypt(payload_dict)
+            self._pending_targets[req_id] = pc_name
+            raw_payload = self.crypto_for(pc_name, use_legacy=use_legacy).encrypt(payload_dict)
 
             try:
                 self.client.publish(topic, raw_payload, qos=1)

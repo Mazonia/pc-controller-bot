@@ -81,7 +81,7 @@ PC Remote Sentinel implements defense-in-depth security mechanisms:
 - Camera and screen recording routines utilize mutex locking to prevent hardware race conditions or device driver crashes.
 
 ### Known Limitations
-- **One shared fleet secret.** Every agent holds the same `FLEET_SECRET`, so whoever controls any one enrolled PC (or reads its `agent.env`) can command the others. Only enroll machines you trust as much as the bot itself.
+- **Shared fleet secret until you run `/securefleet`.** Until a PC has its own key it holds the shared `FLEET_SECRET`, so whoever controls such a PC can command every other PC that is still on the shared secret. Run `/securefleet` to give each PC its own key (agreed over X25519, never sent over the network); the shared secret is then deleted from that PC and is only used to enroll new installs. Then rotate the shared secret with `/rotatesecret` if it may have leaked.
 - **Agents hold the bot token** (for direct media upload). An agent compromise therefore also exposes the Telegram bot token.
 - LAN responses (screenshots, command output) are signed-request but not encrypted. Prefer the cloud relay on untrusted networks.
 - `deploy_network.bat` serves `deploy_config.env` (fleet secret + bot token) over plain HTTP to anyone holding the one-liner URL. Run it only on networks you trust, and stop it when you are done.

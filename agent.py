@@ -64,6 +64,10 @@ AGENT_PORT = int(os.getenv("AGENT_PORT", "9010"))
 AGENT_SECRET = os.getenv("AGENT_SECRET", "").strip()
 # No hard-coded fallback: a missing/weak secret puts the agent in quarantine (see fleet_relay.py)
 FLEET_SECRET = os.getenv("FLEET_SECRET", "").strip() or AGENT_SECRET
+# Per-PC key mode: this PC holds ONLY its own key (issued by the bot) plus the fleet topic id.
+# A compromised PC then cannot command, read or impersonate any other PC.
+PC_KEY = os.getenv("PC_KEY", "").strip()
+FLEET_ID = os.getenv("FLEET_ID", "").strip().lower()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 AUTHORIZED_USER_IDS = os.getenv("AUTHORIZED_USER_IDS", "").strip()
 MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.emqx.io").strip()
@@ -85,6 +89,10 @@ from screen_caster import screen_caster, get_active_window_title
 from fleet_relay import (
     FleetAgentRelay,
     FleetCrypto,
+    is_valid_fleet_id,
+    x25519_keypair,
+    derive_exchanged_pc_key,
+    pc_key_commit_proof,
     LanAuthVerifier,
     get_network_info,
     is_weak_secret,
@@ -530,6 +538,74 @@ def send_document_to_telegram(chat_id: int, file_path: Path, caption: str = "") 
 #   CLOUD RELAY COMMAND DISPATCHER
 # ═══════════════════════════════════════════════════════════════════════
 
+def current_secret() -> str:
+    """Key this agent uses for the relay and LAN auth: its own per-PC key if issued."""
+    return PC_KEY or AGENT_SECRET or FLEET_SECRET
+
+
+def current_fleet_id() -> Optional[str]:
+    return FLEET_ID if is_valid_fleet_id(FLEET_ID) else None
+
+
+_extra_status_cache: dict = {"t": 0.0, "data": {}}
+
+
+def extra_status() -> dict:
+    """Heartbeat extras for health alerts: disk usage and the router fingerprint (cached 5 min)."""
+    data = {}
+    try:
+        import psutil
+        data["disk"] = psutil.disk_usage("C:\\" if sys.platform == "win32" else "/").percent
+    except Exception:
+        pass
+    now = time.time()
+    if now - _extra_status_cache["t"] > 300:
+        try:
+            gw = SystemController.get_hardware_gateway()
+            _extra_status_cache["data"] = {"gateway_mac": gw.get("gateway_mac", "")}
+        except Exception:
+            _extra_status_cache["data"] = {}
+        _extra_status_cache["t"] = now
+    data.update(_extra_status_cache["data"])
+    return data
+
+
+def send_wake_on_lan(mac: str, broadcast: str = "") -> dict:
+    """Send a Wake-on-LAN magic packet to ``mac`` on this PC's network."""
+    import re as _re
+    clean = _re.sub(r"[^0-9A-Fa-f]", "", str(mac or ""))
+    if len(clean) != 12:
+        return {"ok": False, "error": "Invalid MAC address."}
+    packet = b"\xff" * 6 + bytes.fromhex(clean) * 16
+    targets = {"255.255.255.255"}
+    if broadcast and _re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(broadcast)):
+        targets.add(str(broadcast))
+    sent = 0
+    for addr in targets:
+        for port in (9, 7):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    sock.sendto(packet, (addr, port))
+                    sent += 1
+            except Exception as e:
+                logger.debug(f"WoL send to {addr}:{port} failed: {e}")
+    if not sent:
+        return {"ok": False, "error": "Could not send the magic packet from this PC."}
+    return {"ok": True, "msg": f"Magic packet sent from {PC_NAME} ({sent} packets)."}
+
+
+def _remove_env_keys(keys, env_path: Optional[Path] = None) -> None:
+    env_path = env_path or (BASE_DIR / "agent.env")
+    if not env_path.exists():
+        return
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    out = [l for l in lines if l.split("=", 1)[0].strip() not in keys]
+    tmp = env_path.with_suffix(env_path.suffix + ".tmp")
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    os.replace(tmp, env_path)
+
+
 def _persist_env_value(key: str, value: str, env_path: Optional[Path] = None) -> None:
     """Insert/replace KEY=value in agent.env atomically."""
     env_path = env_path or (BASE_DIR / "agent.env")
@@ -548,47 +624,121 @@ def _persist_env_value(key: str, value: str, env_path: Optional[Path] = None) ->
     os.replace(tmp, env_path)
 
 
+def build_relay(secret: str) -> FleetAgentRelay:
+    return FleetAgentRelay(
+        pc_name=PC_NAME,
+        secret=secret,
+        broker=MQTT_BROKER,
+        port=MQTT_PORT,
+        use_tls=MQTT_USE_TLS,
+        command_handler=handle_relay_command,
+        fleet_id=current_fleet_id(),
+        extra_status=extra_status,
+    )
+
+
 def _restart_relay_with_secret(new_secret: str) -> None:
     global relay
     try:
         if relay:
             relay.stop()
-        relay = FleetAgentRelay(
-            pc_name=PC_NAME,
-            secret=new_secret,
-            broker=MQTT_BROKER,
-            port=MQTT_PORT,
-            use_tls=MQTT_USE_TLS,
-            command_handler=handle_relay_command,
-        )
+        relay = build_relay(new_secret)
         relay.start()
         logger.success("🔐 Fleet relay restarted with the rotated secret")
     except Exception as e:
         logger.error(f"Relay restart after secret rotation failed: {e}")
 
 
-def rotate_fleet_secret(new_secret: str) -> dict:
+def rotate_fleet_secret(new_secret: str, fleet_id: Optional[str] = None) -> dict:
     """
     Replace the shared fleet secret. The caller already proved knowledge of the
     current secret (the command decrypted). The response is sent with the OLD
     key, then the relay switches to the new one.
     """
-    global FLEET_SECRET, AGENT_SECRET
+    global FLEET_SECRET, AGENT_SECRET, FLEET_ID
     new_secret = (new_secret or "").strip()
+    if PC_KEY:
+        return {"ok": False, "error": "This PC uses its own per-PC key; re-key it with /securefleet instead."}
     if is_weak_secret(new_secret):
         return {"ok": False, "error": "New secret is too weak (min 16 chars, not a known default)."}
+    if fleet_id is not None and not is_valid_fleet_id(fleet_id):
+        return {"ok": False, "error": "Invalid fleet id."}
     try:
         _persist_env_value("FLEET_SECRET", new_secret)
         if AGENT_SECRET:
             _persist_env_value("AGENT_SECRET", new_secret)
+        if fleet_id:
+            _persist_env_value("FLEET_ID", fleet_id)
     except Exception as e:
         return {"ok": False, "error": f"Could not persist new secret: {e}"}
+    if fleet_id:
+        FLEET_ID = fleet_id
     FLEET_SECRET = new_secret
     if AGENT_SECRET:
         AGENT_SECRET = new_secret
     threading.Timer(2.0, _restart_relay_with_secret, args=(new_secret,)).start()
     logger.warning("🔐 Fleet secret rotated — relay will reconnect with the new key in 2s")
     return {"ok": True, "msg": f"{PC_NAME} switched to the new fleet secret."}
+
+
+def set_pc_key(new_key: str, fleet_id: str) -> dict:
+    """
+    Switch this PC to its own per-PC key. The shared fleet secret is then DELETED
+    from agent.env, so this machine can no longer command or read the others.
+    The caller proved it holds the current key (the command decrypted); the reply
+    goes out under the old key, then the relay reconnects with the new one.
+    """
+    global PC_KEY, FLEET_ID, FLEET_SECRET, AGENT_SECRET
+    new_key = (new_key or "").strip()
+    fleet_id = (fleet_id or "").strip().lower()
+    if is_weak_secret(new_key) or len(new_key) < 32:
+        return {"ok": False, "error": "Per-PC key is too weak."}
+    if not is_valid_fleet_id(fleet_id):
+        return {"ok": False, "error": "Invalid fleet id."}
+    try:
+        _persist_env_value("PC_KEY", new_key)
+        _persist_env_value("FLEET_ID", fleet_id)
+        _remove_env_keys({"FLEET_SECRET", "AGENT_SECRET"})
+    except Exception as e:
+        return {"ok": False, "error": f"Could not persist per-PC key: {e}"}
+    PC_KEY, FLEET_ID = new_key, fleet_id
+    FLEET_SECRET, AGENT_SECRET = "", ""
+    threading.Timer(2.0, _restart_relay_with_secret, args=(new_key,)).start()
+    logger.warning("🔐 Per-PC key installed; shared fleet secret removed from agent.env")
+    return {"ok": True, "msg": f"{PC_NAME} now uses its own key."}
+
+
+_pending_key_exchange: dict = {}
+PC_KEY_EXCHANGE_TTL = 300
+
+
+def pc_key_exchange(bot_pub_b64: str, fleet_id: str) -> dict:
+    """
+    Phase 1: agree a per-PC key with the bot over X25519. Only public keys cross the
+    network. The derived key is held in memory until the bot commits (phase 2).
+    """
+    fleet_id = (fleet_id or "").strip().lower()
+    if not is_valid_fleet_id(fleet_id):
+        return {"ok": False, "error": "Invalid fleet id."}
+    try:
+        priv, agent_pub = x25519_keypair()
+        key = derive_exchanged_pc_key(priv, bot_pub_b64, PC_NAME, fleet_id)
+    except Exception:
+        return {"ok": False, "error": "Invalid key exchange request."}
+    _pending_key_exchange.clear()
+    _pending_key_exchange.update(key=key, fleet_id=fleet_id, expires=time.time() + PC_KEY_EXCHANGE_TTL)
+    return {"ok": True, "agent_pub": agent_pub}
+
+
+def pc_key_commit(proof: str) -> dict:
+    """Phase 2: switch to the exchanged key once the bot proves it derived the same one."""
+    pending = dict(_pending_key_exchange)
+    if not pending or time.time() > pending.get("expires", 0):
+        return {"ok": False, "error": "No pending key exchange (expired or agent restarted)."}
+    if not hmac.compare_digest(str(proof or ""), pc_key_commit_proof(pending["key"])):
+        return {"ok": False, "error": "Key commit proof mismatch."}
+    _pending_key_exchange.clear()
+    return set_pc_key(pending["key"], pending["fleet_id"])
 
 
 def handle_relay_command(data: dict) -> dict:
@@ -605,7 +755,16 @@ def handle_relay_command(data: dict) -> dict:
 
     # 0. SECURITY: rotate the shared fleet secret (accepted even in quarantine)
     if cmd == "rotate_fleet_secret":
-        return rotate_fleet_secret(params.get("new_secret", ""))
+        return rotate_fleet_secret(params.get("new_secret", ""), params.get("fleet_id"))
+
+    if cmd == "pc_key_exchange":
+        return pc_key_exchange(params.get("bot_pub", ""), params.get("fleet_id", ""))
+
+    if cmd == "pc_key_commit":
+        return pc_key_commit(params.get("proof", ""))
+
+    if cmd == "wol":
+        return send_wake_on_lan(params.get("mac", ""), params.get("broadcast", ""))
 
     # 1. STATUS
     if cmd == "status":
@@ -1142,7 +1301,7 @@ def check_lan_request(method: str, raw_target: bytes, body: bytes, headers: dict
     header is only honoured from loopback (the co-located bot during upgrade), or
     everywhere if ALLOW_LEGACY_LAN_AUTH=true.
     """
-    expected = AGENT_SECRET or FLEET_SECRET
+    expected = current_secret()
     if not expected:
         return 403, "Agent has no secret configured"
     ok, reason = _lan_verifier.verify(expected, method, raw_target, body, headers)
@@ -1218,12 +1377,16 @@ async def lan_rotate_secret(request: Request):
     if body.get("enc"):
         import base64
         try:
-            inner = FleetCrypto(AGENT_SECRET or FLEET_SECRET).decrypt(base64.b64decode(body["enc"]))
+            inner = FleetCrypto(current_secret()).decrypt(base64.b64decode(body["enc"]))
         except Exception:
             inner = None
         if not inner:
             raise HTTPException(400, "Could not decrypt rotation payload")
-        return rotate_fleet_secret(str(inner.get("new_secret", "")))
+        if inner.get("op") == "pc_key_exchange":
+            return pc_key_exchange(str(inner.get("bot_pub", "")), str(inner.get("fleet_id", "")))
+        if inner.get("op") == "pc_key_commit":
+            return pc_key_commit(str(inner.get("proof", "")))
+        return rotate_fleet_secret(str(inner.get("new_secret", "")), inner.get("fleet_id"))
     if not _allow_legacy_lan_auth():
         raise HTTPException(400, "Plaintext secret rotation over LAN is disabled; update the bot.")
     return rotate_fleet_secret(str(body.get("new_secret", "")))
@@ -1878,15 +2041,9 @@ def main():
         logger.info(f"Local LAN Port: {AGENT_PORT}")
 
         # 1. Start Cloud Relay (MQTT over TLS)
-        relay = FleetAgentRelay(
-            pc_name=PC_NAME,
-            secret=FLEET_SECRET,
-            broker=MQTT_BROKER,
-            port=MQTT_PORT,
-            use_tls=MQTT_USE_TLS,
-            command_handler=handle_relay_command,
-        )
+        relay = build_relay(current_secret())
         relay.start()
+        logger.info(f"Relay key mode: {'per-PC key' if PC_KEY else 'shared fleet secret'}")
 
         # 2. Dispatch immediate startup Telegram notification (if explicitly enabled)
         if os.getenv("ENABLE_AGENT_TELEGRAM_STARTUP", "false").strip().lower() in ("1", "true", "yes"):

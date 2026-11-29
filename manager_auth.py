@@ -363,6 +363,22 @@ class ManagerAuth:
                 self.save_unlocked()
         return found
 
+    def revoke_all(self) -> Dict[str, Any]:
+        """Remove every manager, invite and pending @username grant (panic button)."""
+        with self._lock:
+            managers = [int(uid) for uid in self.data.get("managers", {}).keys()]
+            counts = {
+                "managers": managers,
+                "invites": len(self.data.get("invites", {})),
+                "pending": len(self.data.get("pending_by_username", {})),
+            }
+            self.data["managers"] = {}
+            self.data["invites"] = {}
+            self.data["pending_by_username"] = {}
+            self.save_unlocked()
+        logger.warning(f"PANIC: revoked {len(managers)} managers, {counts['invites']} invites, {counts['pending']} pending grants")
+        return counts
+
     def toggle_permission(self, user_id: int, perm_key: str) -> Optional[bool]:
         """Toggle an individual granular permission for a manager."""
         with self._lock:

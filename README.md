@@ -28,6 +28,7 @@
   - [🔄 Over-The-Air (OTA) Remote Agent Updates](#ota-remote-updates)
   - [🛡️ Anti-Timeout & Network Resilience Shield](#anti-timeout-network-resilience-shield)
   - [🔒 Enterprise Security Architecture](#enterprise-security-architecture)
+  - [🧰 Fleet Tools: Per-PC Keys, Health Alerts, Schedules, Wake-on-LAN & Panic](#fleet-tools)
 - [🚀 Quick Start Guide](#quick-start-guide)
   - [Step 1: Set Up Your Telegram Bot](#step-1-set-up-your-telegram-bot)
   - [Step 2: Configure Master Settings](#step-2-configure-master-settings)
@@ -268,6 +269,13 @@ Traditional remote desktop tools require port forwarding, static public IPs, com
 
 ---
 
+### 🧰 Fleet Tools: Per-PC Keys, Health Alerts, Schedules, Wake-on-LAN & Panic <a id="fleet-tools"></a>
+- **Per-PC Keys (`/securefleet`)**: Gives every PC its **own** encryption key, agreed with an X25519 key exchange so the key never crosses the network. Afterwards the shared secret is deleted from each PC, so someone who takes over one PC (or reads its `agent.env`) can no longer command, read or impersonate the others. `/securefleet rekey` replaces every online PC's key. New installs still join with the shared *enrollment* secret, and the bot asks you before issuing them a key. Agents must be up to date (`/updateall`) first.
+- **Health Alerts (`/alerts`)**: The owner is notified when a PC has been offline for N minutes (and when it's back), when the system drive or RAM is nearly full, when the CPU stays pegged, or when a PC joins a network (router) it has never been seen on, which can be an early sign of theft. Change thresholds with `/alerts set disk 85`, `/alerts set offline 15` and so on.
+- **Scheduled Actions (`/schedule`)**: Recurring shutdown, restart, sleep, lock, monitors-off, screenshot or webcam actions on one PC or the whole fleet, e.g. `/schedule add "Kids PC" 23:00 weekdays shutdown` or `/schedule add all every 30m screenshot`. Shutdowns and restarts give 60 s warning with a **Cancel** button. Times use `SCHEDULE_TZ` (e.g. `Africa/Accra`) or the bot host's clock. A manager's schedules stop running if their permission is revoked.
+- **Wake-on-LAN (`/wake`)**: Wakes a sleeping or powered-off PC by asking another online PC on the same network to broadcast a magic packet. The bot learns each PC's MAC address automatically while it's online. Wake-on-LAN must be enabled in the PC's BIOS/network adapter, and it works most reliably from sleep.
+- **Panic (`/panic`)**: One confirmation tap revokes every delegated manager, invite link and pending grant, ends all sessions, stops every live screen cast and locks every online PC. (`/lockdown` remains the single-laptop anti-theft mode.)
+
 ## 🚀 Quick Start Guide <a id="quick-start-guide"></a>
 
 ### Step 1: Set Up Your Telegram Bot <a id="step-1-set-up-your-telegram-bot"></a>
@@ -455,6 +463,12 @@ Deploy effortlessly to external PCs with zero internet dependency using your ext
 | `/rename [name]` | Rename a PC with a friendly custom label |
 | `/removepc <name>` | Remove an uninstalled PC from the fleet list |
 | `/reload` | Reload registered fleet registry |
+| `/securefleet [issue\|rekey]` | Give every PC its own encryption key (owner) |
+| `/alerts [on\|off\|set <name> <value>]` | Fleet health alerts: offline, disk, CPU, RAM, unfamiliar network (owner) |
+| `/schedule [add ...\|del <id>]` | Recurring actions, e.g. `/schedule add all 23:00 weekdays shutdown` |
+| `/wake [pc]` | Wake a sleeping/offline PC via Wake-on-LAN |
+| `/panic` | Revoke all managers & sessions, stop casts, lock every PC (owner) |
+| `/rotatesecret` | Rotate the shared enrollment secret on PCs without their own key (owner) |
 
 ---
 

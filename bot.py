@@ -14,6 +14,7 @@ import os
 import sys
 import io
 import time
+import hashlib
 import hmac
 import html
 import json
@@ -49,7 +50,10 @@ from telegram.ext import (
 )
 
 import config
-from fleet_relay import FleetCommanderRelay, FleetCrypto, sign_lan_request
+from fleet_relay import (FleetCommanderRelay, FleetCrypto, sign_lan_request, is_valid_fleet_id, derive_fleet_id,
+                         x25519_keypair, derive_exchanged_pc_key, pc_key_commit_proof)
+from health_monitor import HealthMonitor
+import scheduler as sched_mod
 from manager_auth import manager_auth, DEFAULT_ROLE_PERMISSIONS, PERMISSION_KEYS
 
 
@@ -230,6 +234,39 @@ def get_fleet_secret(fleet: Optional[dict] = None) -> str:
     return (fleet.get("secret", "") or "").strip() or os.getenv("FLEET_SECRET", "").strip() or LEGACY_DEFAULT_SECRET
 
 
+def pinned_fleet_id(fleet: Optional[dict] = None) -> Optional[str]:
+    """Topic namespace pinned when the fleet switched to per-PC keys (None for legacy fleets)."""
+    fleet = fleet if fleet is not None else load_fleet()
+    fid = (fleet.get("fleet_id") or "").strip().lower()
+    return fid if is_valid_fleet_id(fid) else None
+
+
+def find_pc(fleet: dict, name: str) -> Optional[dict]:
+    return next((p for p in fleet.get("pcs", []) if p.get("name") == name), None)
+
+
+def key_for_pc(pc: dict, fleet: Optional[dict] = None) -> str:
+    """A PC's own key if it has been issued one, otherwise the shared fleet secret."""
+    fleet = fleet if fleet is not None else load_fleet()
+    rec = find_pc(fleet, pc.get("name", "")) or pc
+    return rec.get("pc_key") or get_fleet_secret(fleet)
+
+
+def make_agent(pc: dict, fleet: Optional[dict] = None) -> "AgentClient":
+    fleet = fleet if fleet is not None else load_fleet()
+    rec = find_pc(fleet, pc.get("name", "")) or pc
+    return AgentClient(rec, key_for_pc(rec, fleet))
+
+
+def pc_ref(name: str) -> str:
+    """Short stable id for a PC name, safe for Telegram's 64-byte callback data."""
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()[:10]
+
+
+def pc_by_ref(fleet: dict, ref: str) -> Optional[dict]:
+    return next((p for p in fleet.get("pcs", []) if pc_ref(p.get("name", "")) == ref), None)
+
+
 def fleet_secret_is_weak(fleet: Optional[dict] = None) -> bool:
     from fleet_relay import is_weak_secret
     return is_weak_secret(get_fleet_secret(fleet))
@@ -240,26 +277,38 @@ def persist_fleet_secret(new_secret: str) -> None:
     fleet = load_fleet()
     fleet["secret"] = new_secret
     save_fleet(fleet)
+    fid = pinned_fleet_id(fleet)
+    host = next((p for p in fleet.get("pcs", []) if p.get("is_host")), None)
     for env_name in [".env", "agent.env", "deploy_config.env"]:
-        env_path = config.BASE_DIR / env_name
-        if env_path.exists():
-            try:
-                lines = env_path.read_text(encoding="utf-8").splitlines()
-                out, found = [], False
-                for line in lines:
-                    if line.split("=", 1)[0].strip() == "FLEET_SECRET":
-                        out.append(f"FLEET_SECRET={new_secret}")
-                        found = True
-                    else:
-                        out.append(line)
-                if not found:
-                    out.append(f"FLEET_SECRET={new_secret}")
-                tmp = env_path.with_suffix(".tmp")
-                tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-                os.replace(tmp, env_path)
-            except Exception as e:
-                logger.error(f"Error persisting secret in {env_name}: {e}")
+        if env_name == "agent.env" and host and host.get("pc_key"):
+            continue  # the host agent has its own key; don't put the shared secret back on disk
+        values = {"FLEET_SECRET": new_secret}
+        if fid and env_name == "deploy_config.env":
+            values["FLEET_ID"] = fid   # new installs must join the pinned topic namespace
+        write_env_values(config.BASE_DIR / env_name, values)
     os.environ["FLEET_SECRET"] = new_secret
+
+
+def write_env_values(env_path: Path, values: Dict[str, str]) -> None:
+    """Insert/replace KEY=value lines in an existing .env-style file (atomic)."""
+    if not env_path.exists():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        out, seen = [], set()
+        for line in lines:
+            k = line.split("=", 1)[0].strip()
+            if k in values:
+                out.append(f"{k}={values[k]}")
+                seen.add(k)
+            else:
+                out.append(line)
+        out += [f"{k}={v}" for k, v in values.items() if k not in seen]
+        tmp = env_path.with_suffix(".tmp")
+        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+        os.replace(tmp, env_path)
+    except Exception as e:
+        logger.error(f"Error persisting values in {env_path.name}: {e}")
 
 
 class AgentClient:
@@ -312,10 +361,27 @@ class AgentClient:
     async def _post(self, path: str, timeout: float = 30.0, **kwargs) -> httpx.Response:
         return await self._request("POST", path, timeout, **kwargs)
 
-    def _encrypted_rotation_payload(self, new_secret: str) -> dict:
+    def _encrypted_rotation_payload(self, new_secret: str, fleet_id: Optional[str] = None) -> dict:
+        return self._encrypted_payload({"new_secret": new_secret, "fleet_id": fleet_id})
+
+    def _encrypted_payload(self, inner: dict) -> dict:
         import base64
-        blob = FleetCrypto(self.secret).encrypt({"new_secret": new_secret})
+        blob = FleetCrypto(self.secret).encrypt(inner)
         return {"enc": base64.b64encode(blob).decode("ascii")}
+
+    async def pc_key_request(self, op: str, params: dict, use_legacy: bool = False) -> dict:
+        """Per-PC key exchange step (pc_key_exchange / pc_key_commit). Relay first; LAN for the host PC."""
+        if commander_relay and commander_relay.is_connected and (self.is_relay_online() or self.is_local):
+            res = await commander_relay.send_command(self.name, op, params, timeout=20.0, retries=0,
+                                                     use_legacy=use_legacy)
+            if res.get("ok") or not self.is_local:
+                return res
+        if self.is_local:
+            r = await self._post("/security/rotate-secret", json=self._encrypted_payload({"op": op, **params}), timeout=15.0)
+            if r.status_code == 200:
+                return r.json()
+            return {"ok": False, "error": f"HTTP {r.status_code}: {r.text[:120]}"}
+        return {"ok": False, "error": "PC is offline."}
 
     async def health(self) -> Optional[dict]:
         # For local PC, query direct loopback in milliseconds
@@ -851,9 +917,11 @@ class AgentClient:
         r.raise_for_status()
         return r.json()
 
-    async def rotate_secret(self, new_secret: str) -> dict:
+    async def rotate_secret(self, new_secret: str, fleet_id: Optional[str] = None) -> dict:
         """Ask the agent to switch to a new fleet secret (authenticated with the current one)."""
         payload = {"new_secret": new_secret}
+        if fleet_id:
+            payload["fleet_id"] = fleet_id
         if self.is_local:
             try:
                 if commander_relay and commander_relay.is_connected:
@@ -863,7 +931,7 @@ class AgentClient:
             except Exception as e:
                 logger.debug(f"Local agent rotate over relay note: {e}")
             try:
-                r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret), timeout=10.0)
+                r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret, fleet_id), timeout=10.0)
                 if r.status_code == 200:
                     return r.json()
             except Exception as e:
@@ -905,7 +973,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
                     return {"ok": True, "msg": f"{self.name} secret updated and agent restarting."}
             return res
 
-        r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret), timeout=20.0)
+        r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret, fleet_id), timeout=20.0)
         r.raise_for_status()
         return r.json()
 
@@ -1006,6 +1074,9 @@ CALLBACK_PERMISSIONS_PREFIX: List[Tuple[str, str]] = [
     ("cb_alarm", "can_media"),
     ("cb_tts_", "can_media"),
     ("cb_lockdown_", "can_lockdown"),
+    ("cb_wake_", "can_power"),
+    ("cb_tool_wake", "can_power"),
+    ("cb_sch_cancel_", "can_power"),
 ]
 
 
@@ -1201,8 +1272,7 @@ def get_agent(context: ContextTypes.DEFAULT_TYPE, user_id: int = 0) -> Optional[
     pc = get_selected_pc(context, user_id)
     if not pc:
         return None
-    fleet = load_fleet()
-    return AgentClient(pc, get_fleet_secret(fleet))
+    return make_agent(pc)
 
 
 async def require_pc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[AgentClient]:
@@ -1254,7 +1324,7 @@ async def check_fleet_health(fleet: dict) -> Dict[str, dict]:
             return
 
         # 2. Check local LAN HTTP
-        client = AgentClient(pc, secret)
+        client = make_agent(pc, fleet)
         health = await client.health()
         if health:
             results[name] = {
@@ -1494,6 +1564,21 @@ def get_main_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
         r9.append(InlineKeyboardButton("🧹 Clean Storage", callback_data="cb_clean"))
     if r9:
         buttons.append(r9)
+
+    # Row 9b: Fleet tools
+    tools = []
+    if is_own or manager_auth.has_permission(user_id, "can_power"):
+        tools.append(InlineKeyboardButton("💤 Wake PC", callback_data="cb_tool_wake"))
+        tools.append(InlineKeyboardButton("🗓️ Schedules", callback_data="cb_tool_schedule"))
+    if is_own:
+        tools.append(InlineKeyboardButton("🩺 Alerts", callback_data="cb_tool_alerts"))
+    if tools:
+        buttons.append(tools)
+    if is_own:
+        buttons.append([
+            InlineKeyboardButton("🔐 Fleet Keys", callback_data="cb_tool_keys"),
+            InlineKeyboardButton("🆘 PANIC", callback_data="cb_tool_panic"),
+        ])
 
     # Row 10: Rename & Refresh
     r10 = []
@@ -4326,10 +4411,11 @@ async def handle_rotate_secret(update: Update, context: ContextTypes.DEFAULT_TYP
     if not await check_owner_only(update, context, "Fleet Secret Rotation (/rotatesecret)"):
         return
     fleet = load_fleet()
-    pcs = fleet.get("pcs", [])
+    keyed = [pc for pc in fleet.get("pcs", []) if pc.get("pc_key")]
+    pcs = [pc for pc in fleet.get("pcs", []) if not pc.get("pc_key")]  # PCs with their own key are unaffected
     online = []
     for pc in pcs:
-        agent = AgentClient(pc, get_fleet_secret(fleet))
+        agent = make_agent(pc, fleet)
         try:
             if agent.is_local or agent.is_relay_online():
                 online.append(pc)
@@ -4345,6 +4431,8 @@ async def handle_rotate_secret(update: Update, context: ContextTypes.DEFAULT_TYP
             f"Current secret: {'⚠️ <b>WEAK / PUBLIC DEFAULT</b> — anyone could command your PCs' if weak else '✅ strong'}",
             f"Online agents: <b>{len(online)}</b> / {len(pcs)}",
         ]
+        if keyed:
+            lines.append(f"🔑 {len(keyed)} PC(s) use their own key and are not affected (re-key them with /securefleet).")
         if offline:
             lines.append("⚠️ Offline PCs keep the old secret and must be updated manually (agent.env → FLEET_SECRET):")
             lines += [f"• {html.escape(pc.get('label', pc.get('name', '?')))}" for pc in offline]
@@ -4362,7 +4450,7 @@ async def handle_rotate_secret(update: Update, context: ContextTypes.DEFAULT_TYP
     for pc in online:
         label = html.escape(pc.get("label", pc.get("name", "?")))
         try:
-            res = await AgentClient(pc, get_fleet_secret(fleet)).rotate_secret(new_secret)
+            res = await make_agent(pc, fleet).rotate_secret(new_secret, pinned_fleet_id(fleet))
             if res.get("ok"):
                 success += 1
                 results.append(f"• {label}: ✅ switched")
@@ -4371,23 +4459,13 @@ async def handle_rotate_secret(update: Update, context: ContextTypes.DEFAULT_TYP
         except Exception as e:
             results.append(f"• {label}: ❌ {html.escape(str(e))[:80]}")
 
-    if pcs and success == 0:
+    if online and success == 0:
         await update.effective_message.reply_text(
             "❌ No agent accepted the new secret — nothing was changed.\n" + "\n".join(results), parse_mode="HTML")
         return
 
     persist_fleet_secret(new_secret)
-    try:
-        if commander_relay:
-            old = commander_relay
-            old.stop()
-            commander_relay = _FCR(
-                secret=new_secret, broker=old.broker, port=old.port, use_tls=old.use_tls,
-                on_alert_callback=old.on_alert_callback, on_status_callback=old.on_status_callback,
-            )
-            commander_relay.start(asyncio.get_running_loop())
-    except Exception as e:
-        logger.error(f"Commander relay restart failed after rotation: {e}")
+    restart_commander_relay()
 
     user = update.effective_user
     manager_auth.record_audit(user.id if user else 0, user.username if user else "", "FLEET_SECRET_ROTATED",
@@ -4421,7 +4499,7 @@ async def handle_update_all_fleet(update: Update, context: ContextTypes.DEFAULT_
     for pc in pcs:
         name = pc.get("name")
         label = pc.get("label", name)
-        agent = AgentClient(pc, get_fleet_secret(fleet))
+        agent = make_agent(pc, fleet)
         try:
             res = await agent.push_agent_update(zip_b64=b64_zip)
             if res.get("ok"):
@@ -4439,6 +4517,698 @@ async def handle_update_all_fleet(update: Update, context: ContextTypes.DEFAULT_
         f"📡 <i>Online agents are restarting and will reconnect shortly.</i>"
     )
     await safe_edit_text(status_msg, summary, parse_mode="HTML")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#   FLEET TOOLS: PER-PC KEYS · HEALTH ALERTS · SCHEDULES · WAKE-ON-LAN · PANIC
+# ═══════════════════════════════════════════════════════════════════════
+
+_relay_settings: Dict[str, Any] = {}
+health_monitor = HealthMonitor(config.BASE_DIR / "alerts.json")
+schedule_store = sched_mod.ScheduleStore(config.BASE_DIR / "schedules.json")
+_legacy_notice_at: Dict[str, float] = {}
+LEGACY_NOTICE_COOLDOWN = 3600
+
+
+async def _reply(update: Update, text: str, **kwargs):
+    """Reply to a command, or post under the message whose button was pressed."""
+    return await update.effective_message.reply_text(text, parse_mode="HTML", **kwargs)
+
+
+def _notify_owners(bot, text: str, **kwargs) -> None:
+    for uid in config.AUTHORIZED_USER_IDS:
+        try:
+            asyncio.create_task(bot.send_message(chat_id=uid, text=text, parse_mode="HTML", **kwargs))
+        except Exception:
+            pass
+
+
+def relay_online_names() -> set:
+    if not (commander_relay and commander_relay.is_connected):
+        return set()
+    return {n for n, i in commander_relay.get_pc_list().items() if i.get("status") == "online"}
+
+
+def pc_is_reachable(pc: dict, online: Optional[set] = None) -> bool:
+    online = online if online is not None else relay_online_names()
+    return pc.get("name") in online or pc.get("is_host") or pc.get("ip") in ("127.0.0.1", "localhost")
+
+
+# ── Per-PC keys ─────────────────────────────────────────────────────────
+
+def build_commander_relay(fleet: dict) -> FleetCommanderRelay:
+    pcs = fleet.get("pcs", [])
+    return FleetCommanderRelay(
+        secret=get_fleet_secret(fleet),
+        broker=_relay_settings.get("broker") or os.getenv("MQTT_BROKER", "broker.emqx.io").strip(),
+        port=_relay_settings.get("port") or int(os.getenv("MQTT_PORT", "8883")),
+        use_tls=_relay_settings.get("use_tls", True),
+        on_alert_callback=_relay_settings.get("on_alert_callback"),
+        on_status_callback=_relay_settings.get("on_status_callback"),
+        fleet_id=pinned_fleet_id(fleet),
+        pc_keys={p["name"]: p["pc_key"] for p in pcs if p.get("pc_key")},
+        pending_pc_keys={p["name"]: p["pending_pc_key"] for p in pcs if p.get("pending_pc_key")},
+        on_key_confirmed=_relay_settings.get("on_key_confirmed"),
+        on_legacy_status=_relay_settings.get("on_legacy_status"),
+    )
+
+
+def restart_commander_relay() -> None:
+    global commander_relay
+    try:
+        if commander_relay:
+            commander_relay.stop()
+        commander_relay = build_commander_relay(load_fleet())
+        commander_relay.start(asyncio.get_running_loop())
+    except Exception as e:
+        logger.error(f"Commander relay restart failed: {e}")
+
+
+def on_pc_key_confirmed(name: str) -> None:
+    """The agent is now using its exchanged key: make it the PC's only accepted key."""
+    fleet = load_fleet()
+    rec = find_pc(fleet, name)
+    if rec and rec.get("pending_pc_key"):
+        rec["pc_key"] = rec.pop("pending_pc_key")
+        rec["key_issued_at"] = datetime.now(timezone.utc).isoformat()
+        save_fleet(fleet)
+        logger.success(f"🔑 {name} now uses its own key")
+
+
+def _drop_pending_key(name: str) -> None:
+    if commander_relay:
+        commander_relay.drop_pending_pc_key(name)
+    fleet = load_fleet()
+    rec = find_pc(fleet, name)
+    if rec and rec.pop("pending_pc_key", None):
+        save_fleet(fleet)
+
+
+async def on_legacy_key_status(bot, name: str) -> None:
+    """A PC that has its own key showed up on the shared secret (re-installed, or an impostor)."""
+    now = time.time()
+    if now - _legacy_notice_at.get(name, 0) < LEGACY_NOTICE_COOLDOWN:
+        return
+    _legacy_notice_at[name] = now
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔐 I re-installed it: issue a new key",
+                                                     callback_data=f"cb_sk_re_{pc_ref(name)}")]])
+    _notify_owners(bot, (
+        f"⚠️ <b>{html.escape(name)}</b> connected with the <b>shared enrollment secret</b>, but it already has its own key.\n"
+        f"That's expected if you just re-installed it. If you didn't, someone may be impersonating it: ignore this."
+    ), reply_markup=kb)
+
+
+async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
+    """
+    Give one PC its own key with a two-phase X25519 exchange. Returns (status, message),
+    status in {"ok", "pending", "error"}.
+    """
+    fleet = load_fleet()
+    rec = find_pc(fleet, name)
+    if not rec:
+        return "error", "not in fleet"
+    fid = pinned_fleet_id(fleet)
+    if not fid:
+        # Pin the topic namespace the fleet already uses; new installs must join it too.
+        fid = commander_relay.fleet_id if commander_relay else derive_fleet_id(get_fleet_secret(fleet))
+        fleet["fleet_id"] = fid
+        save_fleet(fleet)
+        write_env_values(config.BASE_DIR / "deploy_config.env", {"FLEET_ID": fid})
+    agent = AgentClient(rec, get_fleet_secret(fleet) if use_legacy else key_for_pc(rec, fleet))
+
+    priv, bot_pub = x25519_keypair()
+    try:
+        res = await agent.pc_key_request("pc_key_exchange", {"bot_pub": bot_pub, "fleet_id": fid}, use_legacy)
+    except Exception as e:
+        res = {"ok": False, "error": str(e)}
+    if not res.get("ok") or not res.get("agent_pub"):
+        err = str(res.get("error", "no reply"))
+        if "unknown command" in err.lower():
+            err = "agent is too old: run /updateall first"
+        return "error", err
+    try:
+        new_key = derive_exchanged_pc_key(priv, res["agent_pub"], name, fid)
+    except Exception:
+        return "error", "invalid key exchange reply"
+
+    # Record the key as pending BEFORE committing: if the commit reply is lost but the
+    # agent switched, its next heartbeat under the new key confirms it automatically.
+    fleet = load_fleet()
+    rec = find_pc(fleet, name)
+    rec["pending_pc_key"] = new_key
+    save_fleet(fleet)
+    if commander_relay:
+        commander_relay.set_pending_pc_key(name, new_key)
+
+    try:
+        res = await agent.pc_key_request("pc_key_commit", {"proof": pc_key_commit_proof(new_key)}, use_legacy)
+    except Exception as e:
+        res = {"ok": False, "error": str(e)}
+    if res.get("ok"):
+        if commander_relay:
+            commander_relay.confirm_pc_key(name)
+        else:
+            on_pc_key_confirmed(name)
+        return "ok", "now uses its own key"
+    err = str(res.get("error", ""))
+    if "did not respond" in err or "not connected" in err.lower():
+        return "pending", "no reply yet; it will be confirmed automatically when the PC checks in"
+    _drop_pending_key(name)
+    return "error", err or "commit failed"
+
+
+async def handle_securefleet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/securefleet [issue|rekey] — give every PC its own key so one compromised PC can't control the rest."""
+    if not await check_access(update, context):
+        return
+    if not await check_owner_only(update, context, "Per-PC Keys (/securefleet)"):
+        return
+    fleet = load_fleet()
+    pcs = fleet.get("pcs", [])
+    online = relay_online_names()
+    keyed = [p for p in pcs if p.get("pc_key")]
+    shared = [p for p in pcs if not p.get("pc_key")]
+    mode = (context.args[0].lower() if context.args else "")
+
+    if mode not in ("issue", "confirm", "rekey"):
+        def row(p):
+            dot = "🟢" if pc_is_reachable(p, online) else "🔴"
+            pend = " ⏳" if p.get("pending_pc_key") else ""
+            return f"{dot} {html.escape(p.get('label', p['name']))}{pend}"
+        lines = [
+            "🔐 <b>PER-PC KEYS</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            "With per-PC keys every PC holds <b>only its own key</b>. Anyone who takes over one PC "
+            "(or reads its agent.env) can no longer command, read or impersonate the others. "
+            "The shared secret is deleted from each PC once it has its own key.\n",
+            f"🔑 <b>Own key ({len(keyed)}):</b>",
+            *([row(p) for p in keyed] or ["<i>none yet</i>"]),
+            f"\n🔓 <b>Shared secret ({len(shared)}):</b>",
+            *([row(p) for p in shared] or ["<i>none</i>"]),
+            "\n<i>Keys are agreed with an X25519 exchange: they never travel over the network. "
+            "Offline PCs keep working on their current key; issue theirs when they're back. "
+            "Agents must be up to date (/updateall).</i>",
+        ]
+        n_issue = sum(1 for p in shared if pc_is_reachable(p, online))
+        n_rekey = sum(1 for p in pcs if pc_is_reachable(p, online))
+        buttons = []
+        if n_issue:
+            buttons.append([InlineKeyboardButton(f"🔐 Issue keys to {n_issue} online PC(s)", callback_data="cb_sk_issue")])
+        if keyed and n_rekey:
+            buttons.append([InlineKeyboardButton(f"🔁 Re-key all {n_rekey} online PC(s)", callback_data="cb_sk_rekey")])
+        await _reply(update, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
+        return
+
+    targets = [p for p in (pcs if mode == "rekey" else shared) if pc_is_reachable(p, online)]
+    if not targets:
+        await _reply(update, "ℹ️ No online PCs need a key right now.")
+        return
+    status = await _reply(update, f"🔐 <i>Exchanging keys with {len(targets)} PC(s)...</i>")
+    icons = {"ok": "✅", "pending": "⏳", "error": "❌"}
+    results = []
+    for p in targets:
+        st, msg = await issue_pc_key(p["name"])
+        results.append(f"{icons[st]} {html.escape(p.get('label', p['name']))}: {html.escape(msg)}")
+    user = update.effective_user
+    manager_auth.record_audit(user.id, user.username or str(user.id), "PC_KEYS_ISSUED", "ALL_PCS",
+                              f"{mode}: {sum(r.startswith('✅') for r in results)}/{len(targets)}")
+    left = [p for p in load_fleet().get("pcs", []) if not p.get("pc_key")]
+    tail = ""
+    if left:
+        tail = (f"\n\n🔓 {len(left)} PC(s) still use the shared secret. Run /securefleet again when they're online.")
+    else:
+        tail = ("\n\n🎉 Every PC has its own key. The shared secret now only enrolls new installs: "
+                "rotate it with /rotatesecret if it may have leaked.")
+    await safe_edit_text(status, "🔐 <b>PER-PC KEYS</b>\n" + "\n".join(results) + tail, parse_mode="HTML")
+
+
+# ── Health alerts ───────────────────────────────────────────────────────
+
+def _alerts_keyboard() -> InlineKeyboardMarkup:
+    s = health_monitor.settings
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(("⛔ Turn alerts off" if s["enabled"] else "✅ Turn alerts on"), callback_data="cb_alerts_enabled"),
+        InlineKeyboardButton(("📍 New-network: on" if s["new_network"] else "📍 New-network: off"), callback_data="cb_alerts_network"),
+    ]])
+
+
+async def handle_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/alerts [on|off|set <name> <value>] — fleet health alert settings (owner)."""
+    if not await check_access(update, context):
+        return
+    if not await check_owner_only(update, context, "Health Alerts (/alerts)"):
+        return
+    args = [a.lower() for a in (context.args or [])]
+    try:
+        if args[:1] in (["on"], ["off"]):
+            if health_monitor.settings["enabled"] != (args[0] == "on"):
+                health_monitor.toggle("enabled")
+        elif args[:1] == ["set"] and len(args) == 3:
+            health_monitor.set_value(args[1], args[2])
+        elif args:
+            raise ValueError("Usage: /alerts, /alerts on|off, /alerts set <offline|disk|cpu|cpuminutes|ram|cooldown> <value>")
+    except ValueError as e:
+        await _reply(update, f"⚠️ {html.escape(str(e))}")
+        return
+    await _reply(update, "🩺 <b>FLEET HEALTH ALERTS</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" + health_monitor.summary() +
+                 "\n\n<i>Alerts go to the fleet owner. Disk and router checks need up-to-date agents.</i>",
+                 reply_markup=_alerts_keyboard())
+
+
+def sync_network_details(fleet: dict, relay_pcs: Dict[str, dict]) -> bool:
+    """Remember each PC's MAC / broadcast / IP so it can be woken while offline."""
+    changed = False
+    for p in fleet.get("pcs", []):
+        st = relay_pcs.get(p.get("name"))
+        if not st:
+            continue
+        for src, dst in (("mac", "mac"), ("broadcast", "broadcast"), ("ip", "last_ip")):
+            val = st.get(src)
+            if val and p.get(dst) != val:
+                p[dst] = val
+                changed = True
+    return changed
+
+
+async def health_loop(application: Application):
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if not commander_relay:
+                continue
+            relay_pcs = {n: dict(i) for n, i in list(commander_relay.pcs.items())}  # snapshot: MQTT thread mutates it
+            fleet = load_fleet()
+            if sync_network_details(fleet, relay_pcs):
+                save_fleet(fleet)
+            labels = {p["name"]: html.escape(p.get("label", p["name"])) for p in fleet.get("pcs", [])}
+            known = set(labels)
+            alerts = health_monitor.evaluate({n: st for n, st in relay_pcs.items() if n in known}, labels)
+            for a in alerts:
+                _notify_owners(application.bot, a.text, disable_notification=a.kind == "recovered")
+        except Exception as e:
+            logger.debug(f"health loop error: {e}")
+
+
+# ── Scheduled actions ───────────────────────────────────────────────────
+
+def _resolve_schedule_pc(ref: str, context, user_id: int) -> Tuple[Optional[str], str]:
+    """Return (pc name or '*', label)."""
+    if ref.lower() in ("all", "*"):
+        return "*", "all PCs"
+    fleet = load_fleet()
+    if ref.lower() in ("this", "current", "selected"):
+        pc = get_selected_pc(context, user_id)
+    else:
+        pc = next((p for p in fleet.get("pcs", []) if ref.lower() in (p["name"].lower(), p.get("label", "").lower())), None)
+    if not pc:
+        return None, ""
+    return pc["name"], pc.get("label", pc["name"])
+
+
+def _schedule_list(user_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    is_owner = manager_auth.is_owner(user_id)
+    items = schedule_store.visible_to(user_id, is_owner)
+    tz = sched_mod.get_timezone()
+    tz_name = os.getenv("SCHEDULE_TZ", "").strip() if tz else "bot host local time"
+    lines = ["🗓️ <b>SCHEDULED ACTIONS</b>", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    if not items:
+        lines.append("<i>No schedules yet.</i>")
+    for s_ in items:
+        nxt = datetime.fromtimestamp(s_["next_run"], tz).strftime("%a %d %b %H:%M") if s_.get("next_run") else "—"
+        state = "⏸ paused" if s_.get("paused") else f"next: {nxt}"
+        lines.append(f"<code>{s_['id']}</code> {html.escape(sched_mod.describe(s_))}  <i>({state})</i>")
+        rows.append([
+            InlineKeyboardButton(("▶️ Resume " if s_.get("paused") else "⏸ Pause ") + s_["id"], callback_data=f"cb_sch_tog_{s_['id']}"),
+            InlineKeyboardButton(f"🗑 Delete {s_['id']}", callback_data=f"cb_sch_del_{s_['id']}"),
+        ])
+    lines += [
+        "",
+        "<b>Add:</b> <code>/schedule add &lt;pc|all|this&gt; &lt;HH:MM&gt; [weekdays] &lt;action&gt;</code>",
+        "or <code>/schedule add &lt;pc&gt; every 30m &lt;action&gt;</code>",
+        f"Actions: {', '.join(sched_mod.ACTIONS)}",
+        'Example: <code>/schedule add "Kids PC" 23:00 weekdays shutdown</code>',
+        f"<i>Times are in {html.escape(tz_name)} (set SCHEDULE_TZ, e.g. Africa/Accra).</i>",
+    ]
+    return "\n".join(lines), (InlineKeyboardMarkup(rows) if rows else None)
+
+
+async def handle_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/schedule [add ...|del <id>] — recurring actions on one PC or the whole fleet."""
+    if not await check_access(update, context):
+        return
+    user = update.effective_user
+    args = context.args or []
+    if args and args[0].lower() in ("add", "new"):
+        try:
+            spec = sched_mod.parse_schedule(args[1:])
+        except ValueError as e:
+            await _reply(update, f"⚠️ {html.escape(str(e))}")
+            return
+        perm = sched_mod.ACTIONS[spec["action"]][0]
+        if not await check_permission(update, context, perm, f"Schedule {spec['action']}"):
+            return
+        pc_name, label = _resolve_schedule_pc(spec.pop("pc_ref"), context, user.id)
+        if not pc_name:
+            await _reply(update, "⚠️ PC not found. Use its name or label (quotes for spaces), <code>all</code> or <code>this</code>.")
+            return
+        if pc_name == "*" and not manager_auth.is_owner(user.id) and "*" not in (manager_auth.get_manager(user.id) or {}).get("allowed_pcs", []):
+            await _reply(update, "⛔ Only users with access to every PC can schedule actions for <b>all</b>.")
+            return
+        if pc_name != "*" and not manager_auth.can_manage_pc(user.id, pc_name):
+            await _reply(update, "⛔ You don't have access to that PC.")
+            return
+        spec.update(pc=pc_name, pc_label=label, created_by=user.id, chat_id=update.effective_chat.id)
+        try:
+            item = schedule_store.add(spec, sched_mod.now_local())
+        except ValueError as e:
+            await _reply(update, f"⚠️ {html.escape(str(e))}")
+            return
+        manager_auth.record_audit(user.id, user.username or str(user.id), "SCHEDULE_ADDED", label, sched_mod.describe(item))
+        nxt = datetime.fromtimestamp(item["next_run"], sched_mod.get_timezone()).strftime("%a %d %b %H:%M")
+        await _reply(update, f"✅ Scheduled <code>{item['id']}</code>: {html.escape(sched_mod.describe(item))}\nFirst run: <b>{nxt}</b>")
+        return
+    if args and args[0].lower() in ("del", "delete", "remove", "rm") and len(args) > 1:
+        await _delete_schedule(update, user.id, args[1])
+        return
+    text, kb = _schedule_list(user.id)
+    await _reply(update, text, reply_markup=kb)
+
+
+async def _delete_schedule(update: Update, user_id: int, sid: str):
+    item = schedule_store.get(sid)
+    if not item or not (manager_auth.is_owner(user_id) or item.get("created_by") == user_id):
+        await _reply(update, "⚠️ Schedule not found.")
+        return
+    schedule_store.remove(sid)
+    await _reply(update, f"🗑 Deleted schedule <code>{html.escape(sid)}</code>.")
+
+
+def _schedule_runner_allowed(item: dict, pc_name: str) -> bool:
+    """Re-check the creator's rights at run time: revoked managers' schedules stop running."""
+    uid = item.get("created_by", 0)
+    perm = sched_mod.ACTIONS.get(item["action"], ("can_power",))[0]
+    return manager_auth.is_authorized(uid) and manager_auth.has_permission(uid, perm) and manager_auth.can_manage_pc(uid, pc_name)
+
+
+async def run_scheduled_action(bot, item: dict) -> None:
+    fleet = load_fleet()
+    targets = fleet.get("pcs", []) if item["pc"] == "*" else [p for p in fleet.get("pcs", []) if p["name"] == item["pc"]]
+    chat_id = item.get("chat_id") or item.get("created_by")
+    action = item["action"]
+    results = []
+    for pc in targets:
+        label = html.escape(pc.get("label", pc["name"]))
+        if not _schedule_runner_allowed(item, pc["name"]):
+            results.append(f"⛔ {label}: creator no longer has permission")
+            continue
+        agent = make_agent(pc, fleet)
+        try:
+            if action == "shutdown":
+                res = await agent.power_shutdown(60)
+            elif action == "restart":
+                res = await agent.power_restart(60)
+            elif action == "sleep":
+                res = await agent.power_sleep()
+            elif action == "lock":
+                res = await agent.power_lock()
+            elif action == "monitor_off":
+                res = await agent.monitor_off()
+            elif action in ("screenshot", "webcam"):
+                data = await (agent.screenshot(chat_id=chat_id) if action == "screenshot" else agent.webcam(chat_id=chat_id))
+                if isinstance(data, bytes):
+                    await safe_send_photo(bot, chat_id=chat_id, photo=data, parse_mode="HTML",
+                                          caption=f"⏰ Scheduled {action} — <b>{label}</b>")
+                res = {"ok": True}
+            else:
+                res = {"ok": False, "error": "unknown action"}
+            ok = res.get("ok", True) if isinstance(res, dict) else bool(res)
+            results.append(f"{'✅' if ok else '❌'} {label}" + ("" if ok else f": {html.escape(str(res.get('error', 'failed')))}"))
+        except Exception as e:
+            results.append(f"🔴 {label}: {html.escape(str(e))[:80]}")
+    if action in ("screenshot", "webcam") and all(r.startswith("✅") for r in results):
+        return  # the photos are the notification
+    kb = None
+    if action in ("shutdown", "restart"):
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"✋ Cancel on {html.unescape(p.get('label', p['name']))[:20]}",
+                                                         callback_data=f"cb_sch_cancel_{pc_ref(p['name'])}")]
+                                   for p in targets[:6]])
+    try:
+        await bot.send_message(chat_id=chat_id, parse_mode="HTML", reply_markup=kb, disable_notification=True,
+                               text=f"⏰ <b>Scheduled:</b> {html.escape(sched_mod.describe(item))}\n" + "\n".join(results or ["(no PCs)"]))
+    except Exception:
+        pass
+
+
+async def schedule_loop(application: Application):
+    while True:
+        await asyncio.sleep(20)
+        try:
+            for item in schedule_store.take_due(sched_mod.now_local()):
+                asyncio.create_task(run_scheduled_action(application.bot, item))
+        except Exception as e:
+            logger.debug(f"schedule loop error: {e}")
+
+
+# ── Wake-on-LAN ─────────────────────────────────────────────────────────
+
+def _subnet(ip: str) -> str:
+    parts = str(ip or "").split(".")
+    return ".".join(parts[:3]) if len(parts) == 4 else ""
+
+
+async def wake_pc(target: dict) -> Tuple[bool, str]:
+    """Ask online PCs (same subnet first) to broadcast a magic packet for ``target``."""
+    mac = target.get("mac")
+    if not mac:
+        return False, "No MAC address known yet. The PC must have been online once with an up-to-date agent."
+    online = relay_online_names()
+    fleet = load_fleet()
+    helpers = [p for p in fleet.get("pcs", []) if p["name"] in online and p["name"] != target["name"]]
+    if not helpers:
+        return False, "No other PC is online to send the wake-up packet from."
+    sub = _subnet(target.get("last_ip", ""))
+    same = [p for p in helpers if sub and _subnet(p.get("last_ip", "")) == sub]
+    ordered = (same or helpers)[:3]
+    sent_from = []
+    for h in ordered:
+        try:
+            res = await commander_relay.send_command(h["name"], "wol", {"mac": mac, "broadcast": target.get("broadcast", "")},
+                                                     timeout=12.0, retries=0)
+            if res.get("ok"):
+                sent_from.append(h.get("label", h["name"]))
+        except Exception:
+            pass
+    if not sent_from:
+        return False, "Helper PCs couldn't send the packet (agents may need /updateall)."
+    note = "" if same else "\n⚠️ No helper on the same network: magic packets usually don't cross routers."
+    return True, f"Magic packet sent from {', '.join(html.escape(n) for n in sent_from)}.{note}"
+
+
+async def _watch_wake(bot, chat_id: int, name: str, label: str):
+    for _ in range(36):  # ~3 minutes
+        await asyncio.sleep(5)
+        if name in relay_online_names():
+            await safe_send_message(bot, chat_id, f"✅ <b>{html.escape(label)}</b> is awake and online.", parse_mode="HTML")
+            return
+    await safe_send_message(bot, chat_id, f"⌛ <b>{html.escape(label)}</b> hasn't come online yet. Wake-on-LAN must be "
+                                          f"enabled in its BIOS/network adapter (works best from sleep).", parse_mode="HTML")
+
+
+async def handle_wake(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/wake [pc] — wake a sleeping/offline PC via another online PC on its network."""
+    if not await check_access(update, context):
+        return
+    if not await check_permission(update, context, "can_power", "Wake-on-LAN (/wake)"):
+        return
+    user = update.effective_user
+    fleet = load_fleet()
+    online = relay_online_names()
+    pcs = [p for p in manager_auth.get_allowed_pcs(user.id, fleet.get("pcs", [])) if not p.get("is_host")]
+    if context.args:
+        ref = " ".join(context.args).strip().lower()
+        target = next((p for p in pcs if ref in (p["name"].lower(), p.get("label", "").lower())), None)
+        if not target:
+            await _reply(update, "⚠️ PC not found (or not in your scope).")
+            return
+        await _do_wake(update, context, target)
+        return
+    offline = [p for p in pcs if p["name"] not in online]
+    if not offline:
+        await _reply(update, "💤 All your PCs are online.")
+        return
+    rows = [[InlineKeyboardButton(("💤 " if p.get("mac") else "❔ ") + p.get("label", p["name"])[:40],
+                                  callback_data=f"cb_wake_{pc_ref(p['name'])}")] for p in offline[:20]]
+    await _reply(update, "💤 <b>WAKE A PC</b>\nPick an offline PC (❔ = MAC not known yet):",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _do_wake(update: Update, context: ContextTypes.DEFAULT_TYPE, target: dict):
+    user = update.effective_user
+    if not manager_auth.can_manage_pc(user.id, target["name"]):
+        await _reply(update, "⛔ You don't have access to that PC.")
+        return
+    label = target.get("label", target["name"])
+    if target["name"] in relay_online_names():
+        await _reply(update, f"🟢 <b>{html.escape(label)}</b> is already online.")
+        return
+    ok, msg = await wake_pc(target)
+    manager_auth.record_audit(user.id, user.username or str(user.id), "WAKE_ON_LAN", label, "sent" if ok else "failed")
+    await _reply(update, f"{'⏰' if ok else '❌'} <b>{html.escape(label)}</b>: {msg}")
+    if ok:
+        asyncio.create_task(_watch_wake(context.bot, update.effective_chat.id, target["name"], label))
+
+
+# ── Panic ───────────────────────────────────────────────────────────────
+
+async def handle_panic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/panic — revoke all managers & sessions, stop every live cast and lock every PC."""
+    if not await check_access(update, context):
+        return
+    if not await check_owner_only(update, context, "Panic (/panic)"):
+        return
+    if not (context.args and context.args[0].lower() == "confirm"):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🆘 YES, PANIC NOW", callback_data="cb_panic_confirm")],
+            [InlineKeyboardButton("✖️ Cancel", callback_data="cb_panic_cancel")],
+        ])
+        await _reply(update, (
+            "🆘 <b>PANIC: are you sure?</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "This will immediately:\n"
+            "• revoke <b>every</b> delegated manager, invite link and pending @username grant\n"
+            "• end every logged-in session (including yours, if a PIN is set)\n"
+            "• stop every live screen cast (public links die)\n"
+            "• lock every online PC\n\n"
+            "<i>Managers must be re-invited afterwards.</i>"), reply_markup=kb)
+        return
+    await execute_panic(update, context)
+
+
+async def execute_panic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    status = await _reply(update, "🆘 <i>Panic in progress...</i>")
+    revoked = manager_auth.revoke_all()
+    for uid in revoked["managers"]:
+        try:
+            await execute_remove_manager(uid, context.bot)
+        except Exception:
+            pass
+    sessions = len(authenticated_sessions)
+    authenticated_sessions.clear()
+
+    fleet = load_fleet()
+    online = relay_online_names()
+    targets = [p for p in fleet.get("pcs", []) if pc_is_reachable(p, online)]
+
+    async def secure(pc):
+        agent = make_agent(pc, fleet)
+        label = html.escape(pc.get("label", pc["name"]))
+        out = []
+        for name, coro in (("cast stopped", agent.cast_web_stop()), ("locked", agent.power_lock())):
+            try:
+                res = await asyncio.wait_for(coro, timeout=25)
+                ok = res.get("ok", True) if isinstance(res, dict) else bool(res)
+                out.append(f"{name} ✅" if ok else f"{name} ❌")
+            except Exception:
+                out.append(f"{name} ❌")
+        return f"• {label}: {', '.join(out)}"
+
+    pc_lines = await asyncio.gather(*(secure(p) for p in targets)) if targets else []
+    manager_auth.record_audit(user.id, user.username or str(user.id), "PANIC", "ALL_PCS",
+                              f"{len(revoked['managers'])} managers revoked, {len(targets)} PCs locked")
+    offline = [p.get("label", p["name"]) for p in fleet.get("pcs", []) if p not in targets]
+    text = (
+        "🆘 <b>PANIC COMPLETE</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Managers revoked: <b>{len(revoked['managers'])}</b> · invites: <b>{revoked['invites']}</b> · "
+        f"pending grants: <b>{revoked['pending']}</b>\n"
+        f"🔒 Sessions ended: <b>{sessions}</b>\n\n"
+        + ("\n".join(pc_lines) if pc_lines else "<i>No PCs online.</i>")
+        + (f"\n\n🔴 Offline (not locked): {html.escape(', '.join(offline))}" if offline else "")
+        + "\n\n<b>Next:</b> if a PC or the fleet secret may be compromised, re-key with /securefleet rekey "
+          "and rotate the enrollment secret with /rotatesecret."
+    )
+    await safe_edit_text(status, text, parse_mode="HTML")
+
+
+# ── Button routing for the tools above ──────────────────────────────────
+
+async def route_fleet_tool_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str):
+    query = update.callback_query
+    uid = query.from_user.id
+    is_owner = manager_auth.is_owner(uid)
+    owner_only = data in ("cb_tool_alerts", "cb_tool_keys", "cb_tool_panic", "cb_sk_issue", "cb_sk_rekey",
+                          "cb_alerts_enabled", "cb_alerts_network", "cb_panic_confirm") or data.startswith(("cb_sk_pc_", "cb_sk_re_"))
+    if owner_only and not is_owner:
+        await query.answer("⛔ Restricted to the fleet owner.", show_alert=True)
+        return
+    context.args = []
+
+    if data == "cb_tool_alerts":
+        await handle_alerts(update, context)
+    elif data == "cb_tool_keys":
+        await handle_securefleet(update, context)
+    elif data == "cb_tool_panic":
+        await handle_panic(update, context)
+    elif data == "cb_tool_wake":
+        await handle_wake(update, context)
+    elif data == "cb_tool_schedule":
+        await handle_schedule(update, context)
+    elif data in ("cb_sk_issue", "cb_sk_rekey"):
+        context.args = ["issue" if data == "cb_sk_issue" else "rekey"]
+        await handle_securefleet(update, context)
+    elif data.startswith(("cb_sk_pc_", "cb_sk_re_")):
+        pc = pc_by_ref(load_fleet(), data.rsplit("_", 1)[-1])
+        if not pc:
+            await query.answer("PC not found.", show_alert=True)
+            return
+        st, msg = await issue_pc_key(pc["name"], use_legacy=data.startswith("cb_sk_re_"))
+        manager_auth.record_audit(uid, query.from_user.username or str(uid), "PC_KEY_ISSUED", pc["name"], st)
+        await _reply(update, f"{ {'ok': '✅', 'pending': '⏳', 'error': '❌'}[st] } <b>{html.escape(pc.get('label', pc['name']))}</b>: {html.escape(msg)}")
+    elif data in ("cb_alerts_enabled", "cb_alerts_network"):
+        health_monitor.toggle("enabled" if data == "cb_alerts_enabled" else "new_network")
+        try:
+            await query.edit_message_text(
+                "🩺 <b>FLEET HEALTH ALERTS</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" + health_monitor.summary(),
+                parse_mode="HTML", reply_markup=_alerts_keyboard())
+        except Exception:
+            pass
+    elif data.startswith("cb_sch_tog_"):
+        sid = data[len("cb_sch_tog_"):]
+        item = schedule_store.get(sid)
+        if not item or not (is_owner or item.get("created_by") == uid):
+            await query.answer("Schedule not found.", show_alert=True)
+            return
+        schedule_store.toggle(sid, sched_mod.now_local())
+        text, kb = _schedule_list(uid)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            pass
+    elif data.startswith("cb_sch_del_"):
+        await _delete_schedule(update, uid, data[len("cb_sch_del_"):])
+    elif data.startswith("cb_sch_cancel_"):
+        pc = pc_by_ref(load_fleet(), data.rsplit("_", 1)[-1])
+        if not pc or not manager_auth.can_manage_pc(uid, pc["name"]):
+            await query.answer("PC not found.", show_alert=True)
+            return
+        try:
+            ok = await make_agent(pc).power_cancel_shutdown()
+        except Exception:
+            ok = False
+        await query.answer("✋ Shutdown cancelled." if ok else "Could not cancel (maybe already done).", show_alert=True)
+    elif data.startswith("cb_wake_"):
+        pc = pc_by_ref(load_fleet(), data.rsplit("_", 1)[-1])
+        if not pc:
+            await query.answer("PC not found.", show_alert=True)
+            return
+        await _do_wake(update, context, pc)
+    elif data == "cb_panic_confirm":
+        await execute_panic(update, context)
+    elif data == "cb_panic_cancel":
+        try:
+            await query.edit_message_text("✖️ Panic cancelled.")
+        except Exception:
+            pass
 
 
 # ── Incoming Files, Voice, Text ────────────────────────────────────────
@@ -4863,6 +5633,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_rotate_secret(update, context)
         return
 
+    # ── Fleet tools: keys, alerts, schedules, wake, panic ─────────
+    if data.startswith(("cb_tool_", "cb_sk_", "cb_alerts_", "cb_sch_", "cb_wake_", "cb_panic_")):
+        await route_fleet_tool_callback(update, context, data)
+        return
+
     # ── Manager Delegation Callbacks ──────────────────────────────
     if data == "cb_mgr_list":
         if not manager_auth.is_owner(query.from_user.id):
@@ -5052,7 +5827,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             label = pc.get("label", pc["name"])
 
             # Check if online
-            agent = AgentClient(pc, fleet.get("secret", ""))
+            agent = make_agent(pc, fleet)
             health = await agent.health()
             if not health:
                 offline_buttons = [
@@ -6105,7 +6880,7 @@ async def poll_agent_events(app: Application):
             fleet = load_fleet()
             secret = get_fleet_secret(fleet)
             for pc in fleet["pcs"]:
-                client = AgentClient(pc, secret)
+                client = make_agent(pc, fleet)
                 events = await client.get_events()
                 for event in events:
                     if event.get("type") == "alarm_triggered":
@@ -6305,7 +7080,12 @@ def main():
     app.add_handler(CommandHandler(["lock", "lockpc"], handle_lock))
     app.add_handler(CommandHandler(["sleep", "sleeppc"], handle_sleep))
     app.add_handler(CommandHandler(["track", "locate", "gps"], handle_track))
-    app.add_handler(CommandHandler(["lockdown", "panic"], handle_lockdown))
+    app.add_handler(CommandHandler("lockdown", handle_lockdown))
+    app.add_handler(CommandHandler(["panic", "panicall"], handle_panic))
+    app.add_handler(CommandHandler(["securefleet", "fleetkeys", "pckeys"], handle_securefleet))
+    app.add_handler(CommandHandler(["alerts", "health"], handle_alerts))
+    app.add_handler(CommandHandler(["schedule", "schedules", "cron"], handle_schedule))
+    app.add_handler(CommandHandler(["wake", "wol"], handle_wake))
     app.add_handler(CommandHandler(["unlockdown", "disarm"], handle_unlockdown))
     app.add_handler(CommandHandler(["update", "updatepc", "ota"], handle_update_agent))
     app.add_handler(CommandHandler(["updateall", "update_all"], handle_update_all_fleet))
@@ -6381,7 +7161,10 @@ def main():
             if is_truly_new and pc_name not in _notified_new_pcs:
                 _notified_new_pcs.add(pc_name)
                 # Suppress notification storm if bot just booted with empty/reloaded fleet
+                keyed_fleet = pinned_fleet_id(fleet_data) is not None
                 if time.time() - bot_boot_time > 15.0:
+                    notice_markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+                        "🔐 Issue its own key", callback_data=f"cb_sk_pc_{pc_ref(pc_name)}")]]) if keyed_fleet else None
                     notice_text = (
                         f"🎉 <b>New PC Discovered!</b>\n\n"
                         f"🖥️ <b>PC Name:</b> <code>{html.escape(pc_name)}</code>\n"
@@ -6389,11 +7172,14 @@ def main():
                         f"📡 <b>Status:</b> Online via Cloud Relay\n"
                         f"🕒 <b>Time:</b> <code>{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</code>\n\n"
                         f"✨ <i>Ready to control! Send /pcs or /start to switch to this PC.</i>"
+                        + ("\n\n🔐 <i>It joined with the shared enrollment secret. Not expecting a new PC? "
+                           "Don't issue a key, and remove it with /removepc.</i>" if keyed_fleet else "")
                     )
                     for uid in config.AUTHORIZED_USER_IDS:
                         try:
                             asyncio.create_task(application.bot.send_message(
-                                chat_id=uid, text=notice_text, parse_mode="HTML", disable_notification=True
+                                chat_id=uid, text=notice_text, parse_mode="HTML", disable_notification=True,
+                                reply_markup=notice_markup,
                             ))
                         except Exception as e:
                             logger.debug(f"Could not send fleet notice to {uid}: {e}")
@@ -6435,14 +7221,13 @@ def main():
                 except Exception as e:
                     logger.debug(f"Could not send fleet notice to {uid}: {e}")
 
-        commander_relay = FleetCommanderRelay(
-            secret=secret,
-            broker=broker,
-            port=port,
-            use_tls=use_tls,
-            on_alert_callback=on_fleet_alert,
-            on_status_callback=on_fleet_status,
+        _relay_settings.update(
+            broker=broker, port=port, use_tls=use_tls,
+            on_alert_callback=on_fleet_alert, on_status_callback=on_fleet_status,
+            on_key_confirmed=on_pc_key_confirmed,
+            on_legacy_status=lambda name, data: asyncio.create_task(on_legacy_key_status(application.bot, name)),
         )
+        commander_relay = build_commander_relay(fleet)
         commander_relay.start(asyncio.get_running_loop())
         # Allow relay a brief moment to connect and ingest retained status
         await asyncio.sleep(1.2)
@@ -6483,6 +7268,11 @@ def main():
             BotCommand("alarm", "PC Alarm & Timer: /alarm [time|stop]"),
             BotCommand("track", "Anti-VPN Geolocation & Wi-Fi Tracking"),
             BotCommand("lockdown", "Emergency Laptop Lockdown: /lockdown [loud|silent|off]"),
+            BotCommand("panic", "Revoke all managers, stop casts & lock every PC"),
+            BotCommand("wake", "Wake a sleeping/offline PC (Wake-on-LAN)"),
+            BotCommand("schedule", "Scheduled actions: /schedule add all 23:00 weekdays shutdown"),
+            BotCommand("alerts", "Health alerts: offline, disk, CPU, RAM, new network"),
+            BotCommand("securefleet", "Give every PC its own encryption key"),
             BotCommand("update", "OTA Code Update: /update [all|rollback|status]"),
             BotCommand("lock", "Lock Windows workstation"),
             BotCommand("sleep", "Put PC to sleep"),
@@ -6546,6 +7336,10 @@ def main():
 
         # Start watchdog to keep local host agent alive across sleep/wake
         asyncio.create_task(local_agent_watchdog())
+
+        # Fleet health alerts & scheduled actions
+        asyncio.create_task(health_loop(application))
+        asyncio.create_task(schedule_loop(application))
 
     app.post_init = post_init
     logger.info("🛡️ Fleet Commander Bot is running...")

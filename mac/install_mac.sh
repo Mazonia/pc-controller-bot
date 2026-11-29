@@ -150,6 +150,7 @@ if [ ! -f "$ENV_FILE" ]; then
         TOKEN_VAL=$(grep -E "^TELEGRAM_BOT_TOKEN=" "$SRC_ENV" | cut -d= -f2- | tr -d ' "\r\n' || true)
         AUTH_VAL=$(grep -E "^AUTHORIZED_USER_IDS=" "$SRC_ENV" | cut -d= -f2- | tr -d ' "\r\n' || true)
         SEC_VAL=$(grep -E "^FLEET_SECRET=" "$SRC_ENV" | cut -d= -f2- | tr -d ' "\r\n' || true)
+        FID_VAL=$(grep -E "^FLEET_ID=" "$SRC_ENV" | cut -d= -f2- | tr -d ' "\r\n' || true)
         
         [ -n "$TOKEN_VAL" ] && BOT_TOKEN="$TOKEN_VAL"
         [ -n "$AUTH_VAL" ] && AUTH_IDS="$AUTH_VAL"
@@ -162,6 +163,7 @@ PC_NAME=${HOST_NAME}
 TELEGRAM_BOT_TOKEN=${BOT_TOKEN}
 AUTHORIZED_USER_IDS=${AUTH_IDS}
 FLEET_SECRET=${FLEET_SEC}
+FLEET_ID=${FID_VAL:-}
 AGENT_PORT=9010
 MQTT_BROKER=broker.emqx.io
 MQTT_PORT=8883
