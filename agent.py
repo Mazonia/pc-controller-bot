@@ -89,6 +89,7 @@ from screen_caster import screen_caster, get_active_window_title
 from fleet_relay import (
     FleetAgentRelay,
     FleetCrypto,
+    AGENT_PROTOCOL_VERSION,
     is_valid_fleet_id,
     x25519_keypair,
     derive_exchanged_pc_key,
@@ -552,7 +553,7 @@ _extra_status_cache: dict = {"t": 0.0, "data": {}}
 
 def extra_status() -> dict:
     """Heartbeat extras for health alerts: disk usage and the router fingerprint (cached 5 min)."""
-    data = {}
+    data = {"agent_version": AGENT_PROTOCOL_VERSION}
     try:
         import psutil
         data["disk"] = psutil.disk_usage("C:\\" if sys.platform == "win32" else "/").percent

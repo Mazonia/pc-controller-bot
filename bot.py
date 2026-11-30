@@ -51,6 +51,7 @@ from telegram.ext import (
 
 import config
 from fleet_relay import (FleetCommanderRelay, FleetCrypto, sign_lan_request, is_valid_fleet_id, derive_fleet_id,
+                         AGENT_PROTOCOL_VERSION,
                          x25519_keypair, derive_exchanged_pc_key, pc_key_commit_proof)
 from health_monitor import HealthMonitor
 import scheduler as sched_mod
@@ -943,7 +944,7 @@ class AgentClient:
             if res.get("ok"):
                 return res
             err_msg = str(res.get("error", ""))
-            if "unknown command" in err_msg.lower():
+            if res.get("outdated_agent"):
                 logger.info(f"Remote PC {self.name} is on older agent version. Updating secret via remote command...")
                 import base64
                 inner_code = f"""
@@ -987,10 +988,68 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
             except Exception as e:
                 logger.debug(f"Local agent update failed: {e}. Trying relay...")
         if self.should_use_relay() or (commander_relay and commander_relay.is_connected):
-            return await commander_relay.send_command(self.name, "agent_update", payload, timeout=45.0)
+            res = await commander_relay.send_command(self.name, "agent_update", payload, timeout=45.0)
+            if res.get("outdated_agent"):
+                logger.info(f"{self.name} predates OTA updates; using the compatibility updater")
+                return await self.legacy_bootstrap_update()
+            return res
         r = await self._post("/agent/update", json=payload, timeout=45.0)
         r.raise_for_status()
         return r.json()
+
+    LEGACY_CHUNK_BYTES = 48 * 1024
+
+    async def legacy_bootstrap_update(self) -> dict:
+        """
+        Update an agent from before OTA support (no "agent_update" command). Old agents
+        do support "file_upload" and "cmd": upload the FULL bundle in chunks plus
+        legacy_updater.py, then run the updater. It verifies, test-imports the new agent,
+        installs, restarts and rolls back on failure. Always ships the full bundle, since
+        a new agent.py needs the matching fleet_relay.py.
+        """
+        import base64
+        import hashlib as _hashlib
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        zip_bytes, packaged = create_agent_update_bundle()
+        sha = _hashlib.sha256(zip_bytes).hexdigest()
+        chunks = [zip_bytes[i:i + self.LEGACY_CHUNK_BYTES] for i in range(0, len(zip_bytes), self.LEGACY_CHUNK_BYTES)]
+        for i, chunk in enumerate(chunks):
+            res = await commander_relay.send_command(
+                self.name, "file_upload",
+                {"filename": f"sentinel_update.part{i:03d}", "data_b64": base64.b64encode(chunk).decode("ascii")},
+                timeout=45.0)
+            if not res.get("ok"):
+                return {"ok": False, "error": f"Compatibility update: upload {i + 1}/{len(chunks)} failed: {res.get('error')}"}
+
+        updater = (config.BASE_DIR / "legacy_updater.py").read_bytes()
+        res = await commander_relay.send_command(
+            self.name, "file_upload",
+            {"filename": "sentinel_updater.py", "data_b64": base64.b64encode(updater).decode("ascii")}, timeout=45.0)
+        upd_path = str(res.get("path") or "")
+        if not res.get("ok") or not upd_path:
+            return {"ok": False, "error": f"Compatibility update: could not upload the updater: {res.get('error', 'no path')}"}
+
+        windows = not upd_path.startswith("/")
+        pure = PureWindowsPath if windows else PurePosixPath
+        base = str(pure(upd_path).parent.parent)
+        args = f'--base "{base}" --parts {len(chunks)} --sha256 {sha}'
+        if windows:
+            command = (f'cd /d "{base}" && (if exist python_path.txt (for /f "usebackq delims=" %i in ("python_path.txt") '
+                       f'do "%i" "{upd_path}" {args}) else if exist pc-sentinel-agent.exe ("pc-sentinel-agent.exe" '
+                       f'"{upd_path}" {args}) else (python "{upd_path}" {args}))')
+        else:
+            command = (f'cd "{base}" && ( [ -x venv/bin/python ] && venv/bin/python "{upd_path}" {args} '
+                       f'|| python3 "{upd_path}" {args} )')
+        res = await commander_relay.send_command(self.name, "cmd", {"command": command}, timeout=60.0, retries=0)
+        output = str(res.get("output", "")) + str(res.get("error", ""))
+        if "SENTINEL_UPDATER_STARTED" in output:
+            return {
+                "ok": True, "legacy": True, "updated_files": packaged,
+                "msg": ("Old agent detected — installed the full update in compatibility mode. The new agent is being "
+                        "test-started (about 30–60 s) and rolls back automatically if it fails."),
+            }
+        return {"ok": False, "error": f"Compatibility updater did not start: {output.strip()[-300:] or 'no output'}"}
 
     async def rollback_agent_update(self, backup_id: Optional[str] = None) -> dict:
         payload = {"backup_id": backup_id}
@@ -1320,6 +1379,7 @@ async def check_fleet_health(fleet: dict) -> Dict[str, dict]:
             results[name] = {
                 "online": True,
                 "network": relay_pcs[name].get("network", "Online (Relay)"),
+                "outdated": agent_is_outdated(relay_pcs[name]),
             }
             return
 
@@ -1357,7 +1417,7 @@ def get_pc_picker_keyboard(fleet: dict, health: Dict[str, dict], user_id: int = 
         h_info = health.get(name, {})
         is_online = h_info.get("online", False)
         emoji = "🟢" if is_online else "🔴"
-        btn_text = f"{emoji} {label}"
+        btn_text = f"{emoji} {label}" + (" ⬆️" if h_info.get("outdated") else "")
         try:
             idx = all_pcs.index(pc)
         except ValueError:
@@ -1370,6 +1430,10 @@ def get_pc_picker_keyboard(fleet: dict, health: Dict[str, dict], user_id: int = 
         buttons.append(row)
 
     if not user_id or manager_auth.is_owner(user_id):
+        n_outdated = sum(1 for pc in all_pcs if health.get(pc["name"], {}).get("outdated"))
+        if n_outdated:
+            buttons.append([InlineKeyboardButton(f"⬆️ Update {n_outdated} outdated PC(s)",
+                                                 callback_data="cb_tool_update_outdated")])
         buttons.append([
             InlineKeyboardButton("✏️ Rename PC", callback_data="fleet_rename_menu"),
             InlineKeyboardButton("📊 Overview", callback_data="fleet_overview"),
@@ -4543,6 +4607,45 @@ def _notify_owners(bot, text: str, **kwargs) -> None:
             pass
 
 
+def agent_is_outdated(status: dict) -> bool:
+    """Heartbeats from agents older than this bot lack (or under-report) agent_version."""
+    try:
+        return int(status.get("agent_version") or 0) < AGENT_PROTOCOL_VERSION
+    except (TypeError, ValueError):
+        return True
+
+
+async def update_outdated_pcs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Push the current agent to every online PC that reports an older version (old agents included)."""
+    import base64
+    if not commander_relay:
+        await _reply(update, "☁️ Cloud relay not connected.")
+        return
+    fleet = load_fleet()
+    statuses = commander_relay.get_pc_list()
+    targets = [p for p in fleet.get("pcs", []) if statuses.get(p["name"], {}).get("status") == "online"
+               and agent_is_outdated(statuses[p["name"]])]
+    if not targets:
+        await _reply(update, "✅ Every online PC runs the current agent.")
+        return
+    status = await _reply(update, f"⬆️ <i>Updating {len(targets)} PC(s)...</i>")
+    zip_bytes, _ = create_agent_update_bundle()
+    b64_zip = base64.b64encode(zip_bytes).decode("ascii")
+    lines = []
+    for p in targets:
+        label = html.escape(p.get("label", p["name"]))
+        try:
+            res = await make_agent(p, fleet).push_agent_update(zip_b64=b64_zip)
+            note = " (compatibility mode)" if res.get("legacy") else ""
+            lines.append(f"✅ {label}{note}" if res.get("ok") else f"❌ {label}: {html.escape(str(res.get('error', 'failed')))[:160]}")
+        except Exception as e:
+            lines.append(f"🔴 {label}: {html.escape(str(e))[:100]}")
+    user = update.effective_user
+    manager_auth.record_audit(user.id, user.username or str(user.id), "OTA_UPDATE_OUTDATED", "MULTI", f"{len(targets)} PCs")
+    await safe_edit_text(status, "⬆️ <b>AGENT UPDATES</b>\n" + "\n".join(lines) +
+                         "\n\n<i>Updated PCs restart and reconnect within about a minute.</i>", parse_mode="HTML")
+
+
 def relay_online_names() -> set:
     if not (commander_relay and commander_relay.is_connected):
         return set()
@@ -4643,8 +4746,8 @@ async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
         res = {"ok": False, "error": str(e)}
     if not res.get("ok") or not res.get("agent_pub"):
         err = str(res.get("error", "no reply"))
-        if "unknown command" in err.lower():
-            err = "agent is too old: run /updateall first"
+        if res.get("outdated_agent"):
+            err = "agent is too old: run /update on it first"
         return "error", err
     try:
         new_key = derive_exchanged_pc_key(priv, res["agent_pub"], name, fid)
@@ -5137,6 +5240,7 @@ async def route_fleet_tool_callback(update: Update, context: ContextTypes.DEFAUL
     uid = query.from_user.id
     is_owner = manager_auth.is_owner(uid)
     owner_only = data in ("cb_tool_alerts", "cb_tool_keys", "cb_tool_panic", "cb_sk_issue", "cb_sk_rekey",
+                          "cb_tool_update_outdated",
                           "cb_alerts_enabled", "cb_alerts_network", "cb_panic_confirm") or data.startswith(("cb_sk_pc_", "cb_sk_re_"))
     if owner_only and not is_owner:
         await query.answer("⛔ Restricted to the fleet owner.", show_alert=True)
@@ -5153,6 +5257,8 @@ async def route_fleet_tool_callback(update: Update, context: ContextTypes.DEFAUL
         await handle_wake(update, context)
     elif data == "cb_tool_schedule":
         await handle_schedule(update, context)
+    elif data == "cb_tool_update_outdated":
+        await update_outdated_pcs(update, context)
     elif data in ("cb_sk_issue", "cb_sk_rekey"):
         context.args = ["issue" if data == "cb_sk_issue" else "rekey"]
         await handle_securefleet(update, context)

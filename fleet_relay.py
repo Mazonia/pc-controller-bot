@@ -49,6 +49,10 @@ MIN_SECRET_LENGTH = 16
 # so the owner can rotate the secret remotely instead of losing the machine.
 QUARANTINE_ALLOWED_COMMANDS = {"health", "status", "ping", "rotate_fleet_secret", "pc_key_exchange", "pc_key_commit"}
 
+# Bumped whenever agents gain commands the bot relies on. Agents report it in their
+# heartbeat; the bot flags PCs reporting less (or nothing) as needing /update.
+AGENT_PROTOCOL_VERSION = 3
+
 MAX_COMMAND_AGE_SECONDS = 300      # reject commands older/newer than this (clock skew tolerance)
 REPLAY_CACHE_SECONDS = 900
 
@@ -218,6 +222,20 @@ def is_valid_pc_name(name: Any) -> bool:
         and 0 < len(name) <= 64
         and not any(c in "/+#\\" or ord(c) < 32 for c in name)
     )
+
+
+def mark_outdated(res: dict, pc_name: str, cmd: str) -> dict:
+    """
+    Agents older than the bot answer new commands with "Unknown command: 'x'".
+    Flag those replies and turn the raw error into an actionable message.
+    """
+    if isinstance(res, dict) and not res.get("ok") and str(res.get("error", "")).lower().startswith("unknown command"):
+        res = dict(res)
+        res["outdated_agent"] = True
+        res["raw_error"] = res.get("error")
+        res["error"] = (f"{pc_name} is running an older Sentinel agent that doesn't support this feature yet "
+                        f"('{cmd}'). Send /update to upgrade it — old agents are supported.")
+    return res
 
 
 class ReplayGuard:
@@ -913,7 +931,7 @@ class FleetCommanderRelay:
 
             try:
                 self.client.publish(topic, raw_payload, qos=1)
-                return await asyncio.wait_for(future, timeout=timeout)
+                return mark_outdated(await asyncio.wait_for(future, timeout=timeout), pc_name, cmd)
             except asyncio.TimeoutError:
                 self._pending_requests.pop(req_id, None)
                 last_error = f"PC '{pc_name}' did not respond within {int(timeout)}s (unstable connection or PC is busy/sleeping)."

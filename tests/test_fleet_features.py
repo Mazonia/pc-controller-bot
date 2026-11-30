@@ -161,10 +161,12 @@ def test_issue_reports_old_agents(monkeypatch, tmp_path):
     relay = FleetCommanderRelay(secret=SHARED, fleet_id=FID)
     relay.is_connected = True
     relay.pcs = {"Old": {"status": "online", "last_seen": time.time()}}
-    relay.send_command = AsyncMock(return_value={"ok": False, "error": "Unknown command: 'pc_key_exchange'"})
+    from fleet_relay import mark_outdated
+    relay.send_command = AsyncMock(return_value=mark_outdated(
+        {"ok": False, "error": "Unknown command: 'pc_key_exchange'"}, "Old", "pc_key_exchange"))
     monkeypatch.setattr(bot, "commander_relay", relay)
     status, msg = asyncio.run(bot.issue_pc_key("Old"))
-    assert status == "error" and "/updateall" in msg
+    assert status == "error" and "/update" in msg
 
 
 # ═══════════════════════ health alerts ═══════════════════════
