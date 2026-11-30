@@ -69,7 +69,7 @@ if %errorlevel% neq 0 (
     echo [X] Working Python runtime was NOT found on this PC.
     echo.
     echo  RECOMMENDED ACTION:
-    echo    1. Right-click '1-CLICK-INSTALL.bat' on this drive
+    echo    1. Double-click INSTALL.bat in the PC-Sentinel folder
     echo    2. Select 'Run as administrator'
     echo    [It will automatically install Python from the SSD offline bundle].
     echo.

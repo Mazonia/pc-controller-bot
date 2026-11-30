@@ -77,6 +77,49 @@ echo [*] Target install directory: %DEST_DIR%
 echo [*] Target PC Name: [%COMPUTERNAME%]
 echo.
 
+:: 2a. Portable runtime (built by build_portable.py): a private Python with every package
+::     preinstalled. Fastest and cleanest path - no Python install, no pip, no internet,
+::     nothing outside C:\PCSentinel. Re-installs skip the unpack if the runtime is unchanged.
+set "RUNTIME_MODE=0"
+set "AGENT_EXE=%DEST_DIR%\pc-sentinel-agent.exe"
+if not exist "%SRC_DIR%runtime.zip" goto :find_python
+
+echo [*] Portable runtime found - installing private Python [offline, no pip needed]...
+:: Stop the agent first: its Python lives in the folder we are about to replace.
+taskkill /f /im pc-sentinel-agent.exe >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*PCSentinel*' -or $_.ExecutablePath -like '*PCSentinel*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+schtasks /end /tn "PCSentinelAgent" >nul 2>&1
+set "RT_DIR=%DEST_DIR%\Python"
+set "SRC_RT=%SRC_DIR%runtime.zip"
+set "WANT_ID="
+set "HAVE_ID="
+if exist "%SRC_DIR%runtime.id" set /p WANT_ID=<"%SRC_DIR%runtime.id"
+if exist "%RT_DIR%\.runtime_id" set /p HAVE_ID=<"%RT_DIR%\.runtime_id"
+if defined WANT_ID if "!WANT_ID!"=="!HAVE_ID!" if exist "%RT_DIR%\pc-sentinel-agent.exe" (
+    echo   [OK] Runtime already up to date - skipping unpack.
+    goto :runtime_ready
+)
+if not exist "%DEST_DIR%" mkdir "%DEST_DIR%"
+if exist "%RT_DIR%" rmdir /s /q "%RT_DIR%" >nul 2>&1
+mkdir "%RT_DIR%" >nul 2>&1
+"%SystemRoot%\System32\tar.exe" -xf "%SRC_RT%" -C "%RT_DIR%" >nul 2>&1
+if not exist "%RT_DIR%\pc-sentinel-agent.exe" (
+    echo   [*] Built-in tar unavailable - unpacking with PowerShell [slower]...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath $env:SRC_RT -DestinationPath $env:RT_DIR -Force" >nul 2>&1
+)
+:runtime_ready
+"%RT_DIR%\pc-sentinel-agent.exe" -c "import fastapi, paho.mqtt.client, cryptography, psutil" >nul 2>&1
+if !errorlevel! neq 0 (
+    echo [!] Portable runtime does not run on this PC - falling back to standard Python setup.
+    goto :find_python
+)
+set "PY_CMD=%RT_DIR%\pc-sentinel-agent.exe"
+set "AGENT_EXE=%RT_DIR%\pc-sentinel-agent.exe"
+set "RUNTIME_MODE=1"
+echo   [OK] Private runtime ready.
+goto :py_found
+
+:find_python
 :: 2. Check for working Python
 echo [*] Checking Python environment...
 set "PY_CMD="
@@ -332,6 +375,10 @@ if not exist "%CONFIG_SRC%" (
 
 :: 7. Save verified Python executable path and create named binary
 echo %PY_CMD%> "%DEST_DIR%\python_path.txt"
+if "!RUNTIME_MODE!"=="1" (
+    del /f /q "%DEST_DIR%\pc-sentinel-agent.exe" "%DEST_DIR%\python3*.dll" "%DEST_DIR%\vcruntime140*.dll" >nul 2>&1
+    goto :deps_done
+)
 if not exist "%DEST_DIR%\pc-sentinel-agent.exe" (
     copy "%PY_CMD%" "%DEST_DIR%\pc-sentinel-agent.exe" >nul 2>&1
     for %%d in ("%PY_CMD%") do set "PY_DIR=%%~dpd"
@@ -386,13 +433,14 @@ if !errorlevel! neq 0 (
     )
 )
 
+:deps_done
 :: 9. Authorize Windows Defender Firewall (Prevents any firewall popups or blocks)
 echo [*] Configuring Windows Defender Firewall permissions...
 netsh advfirewall firewall delete rule name="PCSentinelAgent" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelPython" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelPort" >nul 2>&1
 netsh advfirewall firewall delete rule name="PCSentinelStream" >nul 2>&1
-netsh advfirewall firewall add rule name="PCSentinelAgent" dir=in action=allow program="%DEST_DIR%\pc-sentinel-agent.exe" enable=yes profile=private,domain >nul 2>&1
+netsh advfirewall firewall add rule name="PCSentinelAgent" dir=in action=allow program="%AGENT_EXE%" enable=yes profile=private,domain >nul 2>&1
 netsh advfirewall firewall add rule name="PCSentinelPort" dir=in action=allow protocol=TCP localport=9010 enable=yes profile=private,domain >nul 2>&1
 netsh advfirewall firewall add rule name="PCSentinelStream" dir=in action=allow protocol=TCP localport=8585 enable=yes profile=private,domain >nul 2>&1
 
@@ -415,68 +463,64 @@ if %errorlevel% neq 0 (
 copy /y "%DEST_DIR%\start_agent_hidden.vbs" "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\PCSentinelAgent.vbs" >nul 2>&1
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "PCSentinelAgent" /t REG_SZ /d "wscript.exe \"%DEST_DIR%\start_agent_hidden.vbs\"" /f >nul 2>&1
 
-:: 11. Register in USB fleet.json with real LAN IP
-if exist "%SRC_DIR%fleet.json" (
-    echo [*] Registering %COMPUTERNAME% in USB fleet.json...
-    if exist "%SRC_DIR%register_target_pc.py" (
-        "%PY_CMD%" "%SRC_DIR%register_target_pc.py" "%SRC_DIR%fleet.json" "%COMPUTERNAME%"
-    ) else if exist "%DEST_DIR%\register_target_pc.py" (
-        "%PY_CMD%" "%DEST_DIR%\register_target_pc.py" "%SRC_DIR%fleet.json" "%COMPUTERNAME%"
-    )
+:: 11. Note this PC in the drive's installed_pcs.json (names/IPs only, no secrets) so offline
+::     installs can be synced with sync_fleet.bat. PCs with internet register themselves.
+if exist "%SRC_DIR%register_target_pc.py" (
+    "%PY_CMD%" "%SRC_DIR%register_target_pc.py" "%SRC_DIR%installed_pcs.json" "%COMPUTERNAME%" >nul 2>&1
 )
 
 :: 12. Launch agent right now in the background
+set "AGENT_PORT_NUM=9010"
+for /f "tokens=2 delims==" %%p in ('findstr /b /c:"AGENT_PORT=" "%DEST_DIR%\agent.env" 2^>nul') do set "AGENT_PORT_NUM=%%p"
+set "LOG_START=0"
+if exist "%DEST_DIR%\agent.log" for %%A in ("%DEST_DIR%\agent.log") do set "LOG_START=%%~zA"
 echo [*] Starting PC Sentinel Agent in the background...
 wscript.exe "%DEST_DIR%\start_agent_hidden.vbs"
-timeout /t 4 /nobreak >nul
 
-:: 13. Instant Live Verification
-echo [*] Verifying agent startup and responsiveness...
+:: 13. Verify: agent listening locally, then connected to the cloud relay
+echo [*] Waiting for the agent to start...
 set "AGENT_HEALTHY=0"
-for /l %%r in (1,1,3) do (
-    if "!AGENT_HEALTHY!"=="0" (
-        for /f "delims=" %%h in ('"%PY_CMD%" -c "import urllib.request; (lambda: print(urllib.request.urlopen('http://127.0.0.1:9010/health', timeout=3.0).getcode()))()" 2^>nul') do (
-            if "%%h"=="200" set "AGENT_HEALTHY=1"
-        )
-        if "!AGENT_HEALTHY!"=="0" (
-            timeout /t 2 /nobreak >nul
-        )
-    )
+"%PY_CMD%" -c "import socket,sys,time; ok=any((time.sleep(1.5) or socket.socket().connect_ex(('127.0.0.1', int(sys.argv[1]))) == 0) for _ in range(20)); sys.exit(0 if ok else 1)" !AGENT_PORT_NUM! >nul 2>&1
+if !errorlevel! equ 0 set "AGENT_HEALTHY=1"
+set "RELAY_OK=0"
+if "!AGENT_HEALTHY!"=="1" (
+    echo [*] Checking cloud relay connection...
+    "%PY_CMD%" -c "import os,sys,time; p,o=sys.argv[1],int(sys.argv[2] or 0); seen=lambda d: b'Fleet Relay connected' in (d[o:] if len(d)>=o else d); ok=any((time.sleep(1) or (os.path.exists(p) and seen(open(p,'rb').read()))) for _ in range(20)); sys.exit(0 if ok else 1)" "%DEST_DIR%\agent.log" !LOG_START! >nul 2>&1
+    if !errorlevel! equ 0 set "RELAY_OK=1"
 )
 
 echo.
 if "!AGENT_HEALTHY!"=="1" (
     color 0A
     echo ==============================================================
-    echo    [OK] PC REMOTE SENTINEL INSTALLED & VERIFIED ONLINE!
+    echo    [OK] PC REMOTE SENTINEL INSTALLED AND RUNNING
     echo ==============================================================
     echo.
     echo    PC Name:     %COMPUTERNAME%
     echo    Location:    %DEST_DIR%
-    echo    Status:      ACTIVE & LISTENING ON PORT 9010
-    echo    Execution:   Running SILENTLY IN THE BACKGROUND [No Window]
-    echo    Auto-Start:  Enabled on Every Boot / Logon
-    echo    Networking:  Cloud Relay + Direct LAN
+    if "!RUNTIME_MODE!"=="1" echo    Python:      private runtime - this PC's own Python untouched
+    echo    Auto-start:  every logon, silently in the background
+    if "!RELAY_OK!"=="1" (
+        echo    Cloud relay: CONNECTED - it now appears in your bot under /pcs
+    ) else (
+        echo    Cloud relay: not connected yet - no internet? It connects by
+        echo                 itself as soon as this PC gets online.
+    )
     echo.
-    echo    This PC has sent a startup ping to your Telegram Bot!
-    echo    You can safely unplug your USB pendrive now.
+    echo    You can unplug the drive now.
     echo ==============================================================
 ) else (
     color 0E
     echo ==============================================================
-    echo    [!] INSTALLATION COMPLETED — VERIFYING AGENT STATUS
+    echo    [!] INSTALLED, BUT THE AGENT HAS NOT STARTED YET
     echo ==============================================================
-    echo    Agent background task registered and started.
-    echo    Diagnostic boot log preview:
+    echo    Last lines of the agent boot log:
     echo.
     if exist "%DEST_DIR%\agent_boot.log" (
-        type "%DEST_DIR%\agent_boot.log"
-    ) else if exist "%DEST_DIR%\agent.log" (
-        powershell -NoProfile -Command "Get-Content '%DEST_DIR%\agent.log' -Tail 10"
+        powershell -NoProfile -Command "Get-Content -LiteralPath (Join-Path $env:DEST_DIR 'agent_boot.log') -Tail 12"
     )
     echo.
-    echo    Auto-start is enabled. If port 9010 is not up yet,
-    echo    you can run DIAGNOSE-PC.bat to test connectivity.
+    echo    Auto-start is enabled. Run CHECK-PC.bat on the drive for details.
     echo ==============================================================
 )
 echo.
@@ -484,5 +528,5 @@ if "%SILENT_MODE%"=="1" (
     echo [*] Silent network install complete. Exiting...
     exit /b 0
 )
-echo Press any key to finish installation and close this window...
-pause >nul
+echo This window closes in 30 seconds [press any key to close now]...
+timeout /t 30 >nul

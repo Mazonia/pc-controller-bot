@@ -120,7 +120,7 @@ echo    Target PC:   %COMPUTERNAME%
 echo    Status:      All tasks, services, registry, and files deleted.
 echo    System:      Restored to 100%% clean state.
 echo.
-echo    You can now perform a clean reinstall using 1-CLICK-INSTALL.bat!
+echo    To reinstall, run INSTALL.bat from the PC-Sentinel drive.
 echo ==============================================================
 echo.
 pause

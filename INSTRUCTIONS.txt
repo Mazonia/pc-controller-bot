@@ -1,58 +1,29 @@
 ================================================================================
-          PC REMOTE SENTINEL — PORTABLE SSD / USB AUTO-INSTALLER
+          PC REMOTE SENTINEL — PORTABLE SSD / USB INSTALLER
 ================================================================================
 
-HOW TO USE THIS PACKAGE:
---------------------------------------------------------------------------------
-1. COPY TO YOUR SSD OR USB FLASH DRIVE:
-   - Copy all files and folders inside this directory directly onto your
-     external SSD or USB thumb drive (to the root or any folder).
+BUILD THE DRIVE (on your own PC, the one running the bot):
+  1. Plug in the SSD / USB drive.
+  2. Double-click prepare_usb.bat  (or: python build_portable.py)
+  3. Pick the drive. It creates a single folder:  <drive>:\PC-Sentinel
 
-2. CONNECTING TO ANOTHER DEVICE / PC:
-   - Plug your SSD / USB drive into the target Windows PC.
-   - Open the drive in File Explorer.
-   - Double-click "1-CLICK-INSTALL.bat" (or right-click and "Run as administrator").
+INSTALL ON A TARGET PC (no internet or Python needed):
+  1. Open the PC-Sentinel folder on the drive.
+  2. Double-click INSTALL.bat and click "Yes".
+  3. Wait for the green "INSTALLED AND RUNNING" screen, then unplug.
 
-3. WHAT HAPPENS AUTOMATICALLY (Takes ~10-15 seconds, 100% OFFLINE):
-   - Zero Internet Needed: All 32 Python wheels, Cloudflared, and Python installer
-     are pre-bundled in the 'wheels/' folder on this drive.
-   - Python Auto-Install: If Python is missing, it silently installs the bundled
-     official Python installer (python-installer.exe).
-   - Agent Setup: Installs the background agent into C:\PCSentinel.
-   - Dependencies: Installs all pip packages instantly from the local 'wheels/' folder.
-   - Cloud Relay & Telegram: Auto-configures encrypted TLS MQTT relay and Telegram token.
-   - Firewall Rules: Automatically allows the agent in Windows Defender Firewall.
-   - Auto-Start on Boot: Registers a silent Windows Task Scheduler background task
-     that runs on every system startup / user login, even on battery power.
-   - Silent Execution: Launches the agent immediately in the background with no
-     visible console window.
-   - Fleet Tracking: Records the new PC's hostname in fleet.json.
+  With internet the PC appears in your bot (/pcs) immediately; without it, it
+  connects by itself once it gets online.
 
-4. CHECK YOUR TELEGRAM BOT:
-   - If the target PC has Internet access (Wi-Fi, Ethernet, Mobile Hotspot):
-     • The agent connects to the encrypted Cloud Relay broker.
-     • Your Telegram bot will immediately receive an alert:
-       "🟢 New PC Online: [Hostname]"
-     • Open Telegram and send /pcs to switch between your PCs!
+OTHER TOOLS (in the PC-Sentinel folder):
+  CHECK-PC.bat    is the agent running and connected?
+  UNINSTALL.bat   removes everything (all files live under C:\PCSentinel)
 
-   - If the target PC is completely OFFLINE (No Internet):
-     • The installer records the PC with its local LAN IP in 'fleet.json' on this SSD.
-     • When you plug this SSD back into your main Host PC, run 'sync_fleet.bat'.
-     • This instantly syncs the new PC into your Telegram bot!
+UPDATING:
+  After updating the bot code, run UPDATE-SSD.bat to refresh the drive.
+  Already-installed PCs update over the air with /update (old agents included).
 
-5. UNPLUG & GO:
-   - Once the installer says [OK], you can safely unplug your SSD / USB drive.
-   - The PC Sentinel Agent stays permanently active on that PC.
-
-TROUBLESHOOTING / LOGS:
---------------------------------------------------------------------------------
-   - Check C:\PCSentinel\agent.log or C:\PCSentinel\agent_boot.log on the target PC
-     for detailed real-time diagnostic output.
-   - Make sure the target PC is connected to Wi-Fi, Ethernet, or Phone Hotspot
-     so it can report its status to the Cloud Relay.
-
-TO UNINSTALL FROM A PC (OPTIONAL):
---------------------------------------------------------------------------------
-   - Run "uninstall.bat" as administrator. It cleanly removes all files,
-     terminates background processes, and deletes startup/task scheduler entries.
+SECURITY:
+  The drive holds the fleet ENROLLMENT secret and the bot token (never your PIN,
+  fleet.json or any PC's private key). If you lose it: /rotatesecret, then rebuild.
 ================================================================================

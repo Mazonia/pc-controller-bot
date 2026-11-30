@@ -396,27 +396,26 @@ Deploy to any PC on your local Wi-Fi or LAN without touching a USB drive:
 
 ### 🔌 Method 2: Portable SSD & USB 1-Click Auto-Installer (100% Offline) <a id="method-2-portable-ssd-usb-1-click-auto-installer-100-offline"></a>
 
-Deploy effortlessly to external PCs with zero internet dependency using your external SSD or USB flash drive:
+Install on any Windows PC with no internet, no Python and nothing to configure, from an external SSD or USB drive.
 
-1. **Prepare or Update Your SSD / USB Drive:**
-   - Double-click **`UPDATE-SSD.bat`** (or `prepare_usb.bat`) on your main PC. It automatically scans for connected external drives and syncs all agent scripts, configurations, offline Python installer (`python-installer.exe`), and 33 pre-cached offline Python wheels.
-2. **Install on Any Target PC in 10 Seconds:**
-   - Plug your external SSD into the target Windows PC and open the drive in File Explorer.
-   - Double-click **`1-CLICK-INSTALL.bat`** (it automatically requests UAC Administrator privileges).
-   - In ~10-15 seconds, the automated installer:
-     - **Silent Python Installation**: If Python is missing, silently installs the bundled official Python installer (`python-installer.exe`) into `C:\PCSentinel\Python` with `InstallAllUsers=1` and `SimpleInstall=1`.
-     - **100% Offline Dependencies**: Installs all 15 pip requirements directly from the pre-cached `wheels/` folder (including `python-multipart`, `fastapi`, `uvicorn`, `cryptography`, `pillow`, `opencv-python`, `playsound3`, `av`, and `pywin32`).
-     - **Agent Setup**: Installs minimal agent files into `C:\PCSentinel` (~250 KB footprint).
-     - **Firewall Authorization**: Automatically creates Windows Defender Firewall allow rules for Agent port (`9010`) and Live Screen Streamer port (`8585`).
-     - **Silent Auto-Start**: Registers a 24/7 battery-resilient Windows Task Scheduler background task on user logon, backed by Startup folder and Registry Run triple redundancy.
-     - **Fleet Registration**: Automatically records the target PC's hostname and network IP into `fleet.json` on your SSD.
-     - **Silent Background Launch**: Starts the agent immediately hidden in the background without any visible command window.
-3. **Verify Connectivity:**
-   - If the target PC has internet access, it immediately connects to your Telegram Bot and sends a startup ping.
-   - Run **`DIAGNOSE-PC.bat`** at any time to run the live diagnostic inspector and verify agent port 9010, cloud relay, and logs.
-4. **Sync Fleet to Main Bot:**
-   - When you plug the SSD back into your main Host PC, run **`sync_fleet.bat`** to merge newly installed target PCs into your Master Fleet list!
+1. **Build the drive (on your own PC, once):** plug in the drive and double-click **`prepare_usb.bat`** (or run `python build_portable.py`). It creates a single tidy folder:
+   ```
+   PC-Sentinel\
+     INSTALL.bat     ← the only thing to click on a target PC
+     UNINSTALL.bat   CHECK-PC.bat   README.txt
+     files\          agent, private Python runtime, enrollment config
+   ```
+   - `files\runtime.zip` is a **private, prebuilt Python 3.11** (the official embeddable build) with every agent package preinstalled and test-imported at build time.
+   - The drive gets only the enrollment settings (`FLEET_SECRET`, `FLEET_ID`, bot token, owner IDs). It **never** gets your `.env`, `BOT_PIN`, `fleet.json` or any PC's private key.
+   - An old loose-file drive layout is detected and cleaned up (only known Sentinel files are removed).
+   - Re-run it (or **`UPDATE-SSD.bat`**) after updating the code; the runtime is cached, so rebuilds take seconds.
+2. **Install on a target PC:** open `PC-Sentinel`, double-click **`INSTALL.bat`** and click *Yes*. The installer:
+   - unpacks the private runtime to `C:\PCSentinel\Python`, with no Python installer, no pip and no internet. The PC's own Python is untouched and nothing goes in the registry. A re-install skips the unpack when the runtime is unchanged.
+   - copies the agent, locks the folder down, registers silent auto-start and starts the agent.
+   - verifies the agent is **running** and whether it **reached the cloud relay**, then tells you which. A PC without internet connects by itself later.
+3. **Afterwards:** `CHECK-PC.bat` diagnoses a PC; `UNINSTALL.bat` removes everything (it's all under `C:\PCSentinel`). PCs installed offline are listed in `files\installed_pcs.json` (names/IPs only); run `sync_fleet.bat` on your PC if they will never get internet.
 
+*Fallback:* `python build_portable.py --with-fallback` also ships the official Python installer and `wheels\` for very old PCs where the private runtime can't run.
 
 ---
 

@@ -19,3 +19,4 @@ update_staging/
 manifest.json
 alerts.json
 schedules.json
+portable_cache/

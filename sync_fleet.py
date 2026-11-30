@@ -59,7 +59,8 @@ def main():
     # Check root of drives and subdirectories
     for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
         candidates = [
-            Path(f"{letter}:/fleet.json"),
+            Path(f"{letter}:/PC-Sentinel/files/installed_pcs.json"),   # current portable layout
+            Path(f"{letter}:/fleet.json"),                              # older layouts
             Path(f"{letter}:/PC-Sentinel-SSD-Installer/fleet.json"),
             Path(f"{letter}:/PCSentinel/fleet.json"),
         ]
@@ -68,6 +69,7 @@ def main():
                 try:
                     drive_data = json.loads(cp.read_text(encoding="utf-8"))
                     for pc in drive_data.get("pcs", []):
+                        pc = {k: v for k, v in pc.items() if k in ("name", "label", "ip", "port", "network")}
                         name = pc.get("name")
                         if name and name not in existing_names:
                             discovered.append((pc, str(cp)))

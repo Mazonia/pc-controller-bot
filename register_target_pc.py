@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 PC Remote Sentinel — Target PC Registration Helper
-Safely detects local network IP and appends target PC info to fleet.json on the installer drive.
+Records the target PC's name and LAN IP in installed_pcs.json on the installer drive
+(no secrets), so PCs installed offline can be added to the bot later with sync_fleet.bat.
 """
 
 import sys
@@ -28,7 +29,7 @@ def get_local_ip() -> str:
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: register_target_pc.py <fleet_json_path> <pc_name>")
+        print("Usage: register_target_pc.py <installed_pcs.json> <pc_name>")
         return
 
     fleet_path = Path(sys.argv[1])
@@ -40,13 +41,13 @@ def main():
     local_ip = get_local_ip()
     network_type = f"LAN ({local_ip})" if local_ip != "127.0.0.1" else "Remote/Relay"
 
-    if not fleet_path.exists():
-        fleet_data = {"secret": "sentinel-fleet-secret-2026", "pcs": []}
-    else:
+    fleet_data = {"pcs": []}
+    if fleet_path.exists():
         try:
             fleet_data = json.loads(fleet_path.read_text(encoding="utf-8"))
         except Exception:
-            fleet_data = {"secret": "sentinel-fleet-secret-2026", "pcs": []}
+            pass
+    fleet_data.pop("secret", None)  # never store secrets on the drive
 
     pcs = fleet_data.setdefault("pcs", [])
 

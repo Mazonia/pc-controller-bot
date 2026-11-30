@@ -128,3 +128,30 @@ def test_updater_only_deletes_its_uploaded_copy(tmp_path, listening_port):
     base, n, sha = _stage(tmp_path, {"agent.py": "NEW = True\n"})
     assert lu.stage2(base, n, sha, 0, listening_port) == 0
     assert repo_copy.exists()
+
+
+def test_agent_files_import_every_typing_name_they_use():
+    """Regression: system_controller used Union without importing it. Python 3.14 hides this
+    (lazy annotations) but agents on 3.11-3.13 crashed on import."""
+    import ast
+    from pathlib import Path
+    root = Path(lu.__file__).resolve().parent
+    for name in ("agent.py", "fleet_relay.py", "system_controller.py", "screen_caster.py", "diagnose_agent.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        imported = {(a.asname or a.name).split(".")[0] for n in ast.walk(tree)
+                    if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+        used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        missing = {"Union", "Optional", "List", "Dict", "Tuple", "Any", "Callable", "Set"} & used - imported
+        assert not missing, f"{name} uses {missing} without importing them"
+
+
+def test_ota_rejects_update_that_fails_to_import(tmp_path, monkeypatch):
+    import agent
+    for core in ("agent.py", "fleet_relay.py", "system_controller.py", "screen_caster.py"):
+        (tmp_path / core).write_text("X = 1\n")
+    monkeypatch.setattr(agent, "BASE_DIR", tmp_path)
+    import base64
+    bad = base64.b64encode(b"import module_that_does_not_exist_xyz\n").decode()
+    res = agent.apply_agent_update(files_dict={"agent.py": bad})
+    assert res["ok"] is False and "fails to start" in res["error"]
+    assert (tmp_path / "agent.py").read_text() == "X = 1\n"

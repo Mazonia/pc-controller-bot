@@ -10,6 +10,7 @@ import sys
 import ssl
 import time
 import socket
+import urllib.error
 import urllib.request
 import subprocess
 from pathlib import Path
@@ -32,7 +33,7 @@ def check_directory():
     if not DEST_DIR.exists():
         print(f"    [X] {DEST_DIR} does NOT exist!")
         print("        The PC Sentinel Agent is not installed on this PC.")
-        print("        Please run 1-CLICK-INSTALL.bat as Administrator.")
+        print("        Please run INSTALL.bat from the PC-Sentinel drive folder.")
         return False
     print(f"    [OK] Installation directory found at {DEST_DIR}")
     
@@ -100,20 +101,39 @@ def check_dependencies():
     return all_ok
 
 
+def read_agent_env() -> dict:
+    values = {}
+    env = DEST_DIR / "agent.env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                values[k.strip()] = v.strip()
+    return values
+
+
 def check_http():
-    print("\n[4] Testing Local HTTP Agent (port 9010)...")
+    env = read_agent_env()
+    port = int(env.get("AGENT_PORT", "9010") or 9010)
+    key_mode = "own per-PC key" if env.get("PC_KEY") else "shared fleet secret"
+    print(f"\n[4] Testing Local HTTP Agent (port {port}, using {key_mode})...")
+    # The LAN API needs auth; from this PC (loopback) the agent accepts its own key as a header.
+    secret = env.get("PC_KEY") or env.get("AGENT_SECRET") or env.get("FLEET_SECRET") or ""
     try:
-        req = urllib.request.urlopen("http://127.0.0.1:9010/health", timeout=3.0)
-        code = req.getcode()
-        body = req.read().decode("utf-8")
-        if code == 200:
-            print(f"    [OK] Agent is ACTIVE and responding: {body.strip()}")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/health", headers={"X-Agent-Secret": secret})
+        resp = urllib.request.urlopen(req, timeout=3.0)
+        body = resp.read().decode("utf-8")
+        print(f"    [OK] Agent is ACTIVE and responding: {body.strip()[:200]}")
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 423):
+            print(f"    [OK] Agent is RUNNING on port {port} (HTTP {e.code}: "
+                  f"{'quarantine - weak secret, run /rotatesecret' if e.code == 423 else 'key in agent.env differs from the running agent'})")
             return True
-        else:
-            print(f"    [!] Port 9010 responded with unexpected code {code}")
-            return False
+        print(f"    [!] Port {port} responded with unexpected code {e.code}")
+        return False
     except urllib.error.URLError as e:
-        print(f"    [!] Port 9010 not responding: {e.reason}")
+        print(f"    [!] Port {port} not responding: {e.reason}")
         print("        The background agent process is either stopped or still starting up.")
         return False
     except Exception as e:

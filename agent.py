@@ -44,6 +44,10 @@ from loguru import logger
 # ── Configuration ──────────────────────────────────────────────────────
 
 BASE_DIR = Path(__file__).resolve().parent
+# Embeddable/isolated Python (the portable runtime) doesn't add the script's folder to
+# sys.path, so make sure sibling modules (fleet_relay, system_controller, ...) import.
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 load_dotenv(BASE_DIR / "agent.env")
 load_dotenv(BASE_DIR / ".env")
 
@@ -244,6 +248,32 @@ def apply_agent_update(zip_b64: Optional[str] = None, files_dict: Optional[dict]
                     shutil.rmtree(staging_dir, ignore_errors=True)
                     logger.error(f"OTA update rejected due to syntax error in {staged_name}: {pe}")
                     return {"ok": False, "error": f"Syntax error in {staged_name}: {pe}"}
+
+        # 4b. Import probe: the updated agent must actually import with THIS PC's Python.
+        #     py_compile can't catch e.g. names that only fail on older Python versions,
+        #     and a broken import would leave the PC unreachable.
+        agent_src = staging_dir / "agent.py" if (staging_dir / "agent.py").exists() else BASE_DIR / "agent.py"
+        if any(n.endswith(".py") for n in staged_files) and agent_src.exists():
+            probe_dir = BASE_DIR / "_update_probe"
+            shutil.rmtree(probe_dir, ignore_errors=True)
+            probe_dir.mkdir(parents=True)
+            for core in ("agent.py", "fleet_relay.py", "system_controller.py", "screen_caster.py"):
+                src = staging_dir / core if (staging_dir / core).exists() else BASE_DIR / core
+                if src.exists():
+                    shutil.copy2(src, probe_dir / core)
+            try:
+                probe = subprocess.run(
+                    [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import agent", str(probe_dir)],
+                    cwd=str(probe_dir), capture_output=True, text=True, timeout=120,
+                )
+            finally:
+                shutil.rmtree(probe_dir, ignore_errors=True)
+            if probe.returncode != 0:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                tail = (probe.stderr or probe.stdout or "").strip().splitlines()[-3:]
+                logger.error("OTA update rejected: new agent fails to import:\n" + (probe.stderr or "")[-1500:])
+                return {"ok": False, "error": "Update rejected: the new agent fails to start on this PC "
+                                              f"({sys.version.split()[0]}): " + " | ".join(tail)[-300:]}
 
         # 5. Backup existing files before overwriting
         backup_dir.mkdir(parents=True, exist_ok=True)
