@@ -157,17 +157,79 @@ class SystemController:
             return False, f"Screenshot error: {err}"
 
     @staticmethod
+    def _open_camera(preferred_index: int = 0):
+        """Open the first working camera, trying each capture backend and the first few device indexes."""
+        if IS_MAC:
+            backends = [cv2.CAP_AVFOUNDATION, cv2.CAP_ANY]
+        elif IS_WINDOWS:
+            backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF]
+        else:
+            backends = [cv2.CAP_ANY]
+        indexes = [preferred_index] + [i for i in range(3) if i != preferred_index]
+        for index in indexes:
+            for backend in backends:
+                try:
+                    cap = cv2.VideoCapture(index, backend)
+                    if cap.isOpened():
+                        return cap
+                    cap.release()
+                except Exception as e:
+                    logger.debug(f"Camera {index} backend {backend} failed: {e}")
+        return None
+
+    @staticmethod
+    def _registry_consent(root, path: str) -> str:
+        try:
+            import winreg
+            with winreg.OpenKey(root, path) as key:
+                return str(winreg.QueryValueEx(key, "Value")[0])
+        except Exception:
+            return ""
+
+    @staticmethod
+    def count_cameras_windows() -> Optional[int]:
+        """Number of camera devices Windows currently sees, or None if it can't be determined."""
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "@(Get-CimInstance Win32_PnPEntity -Filter \"PNPClass='Camera' OR PNPClass='Image'\").Count"],
+                capture_output=True, text=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout.strip()
+            return int(out.splitlines()[-1]) if out else None
+        except Exception as e:
+            logger.debug(f"Camera device count failed: {e}")
+            return None
+
+    @staticmethod
+    def diagnose_camera_failure() -> str:
+        """Explain in plain words why no camera could be opened."""
+        if not IS_WINDOWS:
+            return "Could not open the webcam (no camera found, or camera access is blocked in system privacy settings)."
+        import winreg
+        base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+        if SystemController._registry_consent(winreg.HKEY_LOCAL_MACHINE, base) == "Deny":
+            return "Camera access is turned off for this PC (Settings > Privacy & security > Camera > Camera access)."
+        if SystemController._registry_consent(winreg.HKEY_CURRENT_USER, base) == "Deny":
+            return "Camera access is turned off for this user (Settings > Privacy & security > Camera)."
+        if SystemController._registry_consent(winreg.HKEY_CURRENT_USER, base + r"\NonPackaged") == "Deny":
+            return ("Windows blocks desktop apps from the camera (Settings > Privacy & security > Camera > "
+                    "'Let desktop apps access your camera').")
+        count = SystemController.count_cameras_windows()
+        if count == 0:
+            return ("Windows does not detect any camera on this PC. It may have no webcam, or the camera is disabled "
+                    "(Device Manager, BIOS, a camera key/switch or privacy shutter) or its driver is missing.")
+        return "A camera exists but could not be opened. It is probably in use by another app (Camera, Teams, Zoom...)."
+
+    @staticmethod
     def take_webcam_photo(output_path: Path, camera_index: int = 0) -> Tuple[bool, str]:
         """Capture a single photo from webcam."""
         if cv2 is None:
             return False, "OpenCV (cv2) is not installed."
-        
-        backend = cv2.CAP_AVFOUNDATION if IS_MAC else cv2.CAP_DSHOW
-        cap = cv2.VideoCapture(camera_index, backend)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(camera_index)
-        if not cap.isOpened():
-            return False, "Could not access webcam device."
+
+        cap = SystemController._open_camera(camera_index)
+        if cap is None:
+            return False, SystemController.diagnose_camera_failure()
 
         try:
             # Let sensor adjust for 3 frames
@@ -188,13 +250,10 @@ class SystemController:
         """Record video clip from webcam for specified seconds."""
         if cv2 is None:
             return False, "OpenCV is not installed."
-        
-        backend = cv2.CAP_AVFOUNDATION if IS_MAC else cv2.CAP_DSHOW
-        cap = cv2.VideoCapture(camera_index, backend)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(camera_index)
-        if not cap.isOpened():
-            return False, "Could not open webcam."
+
+        cap = SystemController._open_camera(camera_index)
+        if cap is None:
+            return False, SystemController.diagnose_camera_failure()
 
         try:
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640)
@@ -617,7 +676,7 @@ class SystemController:
                         current_net["signal"] = line.split(":", 1)[1].strip()
                     elif current_net and line.startswith("Channel") and ":" in line:
                         current_net["channel"] = line.split(":", 1)[1].strip()
-                result["visible_networks"] = result["visible_networks"][:5]
+                result["visible_networks"] = result["visible_networks"][:20]
             except Exception as e:
                 logger.debug(f"Error querying visible networks: {e}")
 
@@ -767,33 +826,144 @@ class SystemController:
 
         return result
 
+    LOCATION_OFF_HINT = ("Turn on Settings > Privacy & security > Location (and 'Let desktop apps access your "
+                         "location') on this PC for an accurate position.")
+
+    _WINDOWS_LOCATION_PS = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Device
+$w=New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::High)
+[void]$w.TryStart($false,[TimeSpan]::FromSeconds(2))
+$end=(Get-Date).AddSeconds(__WAIT__); $best=$null; $first=$null
+while((Get-Date) -lt $end -and $w.Permission -ne 'Denied' -and $w.Status -ne 'Disabled'){
+  $l=$w.Position.Location
+  if(-not $l.IsUnknown){
+    if(-not $first){$first=Get-Date}
+    if(-not $best -or $l.HorizontalAccuracy -lt $best.HorizontalAccuracy){$best=$l}
+    if($best.HorizontalAccuracy -le 60 -or ((Get-Date)-$first).TotalSeconds -ge 4){break}
+  }
+  Start-Sleep -Milliseconds 300
+}
+$o=@{status="$($w.Status)";permission="$($w.Permission)"}
+if($best){$o.lat=$best.Latitude;$o.lon=$best.Longitude;$o.acc=$best.HorizontalAccuracy}
+$w.Stop()
+$o|ConvertTo-Json -Compress
+"""
+
     @staticmethod
-    def query_wifi_bssid_location(bssid: str) -> Optional[Dict[str, Any]]:
-        """Query open Wi-Fi BSSID database to resolve physical coordinates bypassing any VPN."""
-        if not bssid or bssid.count(":") != 5:
+    def _location_result(lat: float, lon: float, accuracy_m: Optional[float], source: str) -> Dict[str, Any]:
+        return {
+            "lat": lat,
+            "lon": lon,
+            "accuracy_m": round(accuracy_m) if accuracy_m else None,
+            "source": source,
+            "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
+            "osm_maps": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}",
+        }
+
+    @staticmethod
+    def get_windows_location(wait_sec: int = 12) -> Dict[str, Any]:
+        """Position from the Windows Location Service (GPS / Wi-Fi positioning), typically within tens to a few hundred metres."""
+        if not IS_WINDOWS:
+            return {"ok": False, "error": "Windows Location Service is only available on Windows."}
+        import json
+        script = SystemController._WINDOWS_LOCATION_PS.replace("__WAIT__", str(int(wait_sec)))
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                capture_output=True, text=True, timeout=wait_sec + 20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout.strip()
+            data = json.loads(out.splitlines()[-1]) if out else {}
+        except Exception as e:
+            logger.debug(f"Windows location query failed: {e}")
+            return {"ok": False, "error": f"Windows location query failed: {e}"}
+
+        if data.get("lat") is not None and data.get("lon") is not None:
+            res = SystemController._location_result(float(data["lat"]), float(data["lon"]), data.get("acc"),
+                                                    "Windows Location Service")
+            res["ok"] = True
+            return res
+        if data.get("permission") == "Denied" or data.get("status") == "Disabled":
+            return {"ok": False, "location_off": True, "error": "Location is turned off or blocked on this PC."}
+        return {"ok": False, "error": f"No position fix (status: {data.get('status') or 'unknown'})."}
+
+    @staticmethod
+    def _signal_to_dbm(signal: str) -> Optional[int]:
+        """netsh reports signal quality as a percentage; Windows maps 0-100% linearly onto about -100..-50 dBm."""
+        m = re.search(r"(-?\d+)", signal or "")
+        if not m:
+            return None
+        value = int(m.group(1))
+        return value if value < 0 else int(value / 2 - 100)
+
+    @staticmethod
+    def query_wifi_scan_location(wifi: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Locate the PC from the Wi-Fi access points it can see, via the open BeaconDB database (no API key)."""
+        aps: Dict[str, Dict[str, Any]] = {}
+        nets = list(wifi.get("visible_networks") or [])
+        if wifi.get("bssid"):
+            nets.append({"bssid": wifi["bssid"], "signal": wifi.get("signal", ""), "ssid": wifi.get("ssid", "")})
+        for net in nets:
+            mac = (net.get("bssid") or "").lower()
+            if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac) or (net.get("ssid") or "").endswith("_nomap"):
+                continue
+            ap: Dict[str, Any] = {"macAddress": mac}
+            dbm = SystemController._signal_to_dbm(net.get("signal", ""))
+            if dbm is not None:
+                ap["signalStrength"] = dbm
+            aps[mac] = ap
+        if len(aps) < 2:
             return None
         import httpx
         try:
-            url = f"https://api.mylnikov.org/geolocation/wifi?bssid={bssid}"
-            resp = httpx.get(url, timeout=2.5)
+            resp = httpx.post("https://api.beacondb.net/v1/geolocate",
+                              json={"considerIp": False, "wifiAccessPoints": list(aps.values())},
+                              headers={"User-Agent": "PC-Remote-Sentinel"}, timeout=6.0)
             if resp.status_code == 200:
                 data = resp.json()
-                if data.get("result") == 200 and data.get("data"):
-                    d = data["data"]
-                    lat = float(d.get("lat", 0.0))
-                    lon = float(d.get("lon", 0.0))
-                    if lat != 0.0 or lon != 0.0:
-                        return {
-                            "lat": lat,
-                            "lon": lon,
-                            "range_m": d.get("range", 100),
-                            "source": "Wi-Fi Router BSSID Physical Positioning",
-                            "google_maps": f"https://www.google.com/maps?q={lat},{lon}",
-                            "osm_maps": f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}",
-                        }
+                loc = data.get("location") or {}
+                if loc.get("lat") is not None and loc.get("lng") is not None:
+                    return SystemController._location_result(float(loc["lat"]), float(loc["lng"]), data.get("accuracy"),
+                                                             f"Nearby Wi-Fi networks ({len(aps)} seen)")
         except Exception as e:
-            logger.debug(f"BSSID physical geolocation lookup notice: {e}")
+            logger.debug(f"Wi-Fi scan geolocation failed: {e}")
         return None
+
+    @staticmethod
+    def reverse_geocode(lat: float, lon: float) -> Dict[str, str]:
+        """Turn coordinates into a town / region / country name (OpenStreetMap Nominatim)."""
+        import httpx
+        try:
+            resp = httpx.get("https://nominatim.openstreetmap.org/reverse",
+                             params={"format": "jsonv2", "lat": lat, "lon": lon, "zoom": 16, "addressdetails": 1},
+                             headers={"User-Agent": "PC-Remote-Sentinel", "Accept-Language": "en"}, timeout=5.0)
+            if resp.status_code == 200:
+                addr = resp.json().get("address") or {}
+                area = next((addr[k] for k in ("suburb", "neighbourhood", "quarter", "hamlet") if addr.get(k)), "")
+                town = next((addr[k] for k in ("city", "town", "village", "municipality", "county") if addr.get(k)), "")
+                return {
+                    "area": area,
+                    "town": town,
+                    "region": addr.get("state") or addr.get("region") or "",
+                    "country": addr.get("country") or "",
+                    "road": addr.get("road") or "",
+                }
+        except Exception as e:
+            logger.debug(f"Reverse geocoding failed: {e}")
+        return {}
+
+    @staticmethod
+    def get_precise_location(wifi: Dict[str, Any]) -> Dict[str, Any]:
+        """Best available physical position: Windows Location Service, then nearby Wi-Fi networks."""
+        win = SystemController.get_windows_location()
+        hint = SystemController.LOCATION_OFF_HINT if win.get("location_off") else ""
+        best = win if win.get("ok") else SystemController.query_wifi_scan_location(wifi)
+        if not best:
+            return {"ok": False, "error": win.get("error", "No precise position available."), "hint": hint}
+        best = dict(best, ok=True, hint=hint)
+        best["place"] = SystemController.reverse_geocode(best["lat"], best["lon"])
+        return best
 
     @staticmethod
     def get_tracking_info() -> Dict[str, Any]:
@@ -802,17 +972,18 @@ class SystemController:
         equipped with Anti-VPN detection and physical Wi-Fi hardware anchoring.
         """
         try:
-            battery = SystemController.get_battery_status()
+            from concurrent.futures import ThreadPoolExecutor
             wifi = SystemController.get_wifi_details()
-            geo = SystemController.get_geolocation()
-            session = SystemController.get_session_state()
-            vpn = SystemController.detect_vpn_interfaces()
-            gw = SystemController.get_hardware_gateway()
-
-            # Attempt physical Wi-Fi BSSID geolocation (bypasses software VPN)
-            physical_geo = None
-            if wifi.get("bssid"):
-                physical_geo = SystemController.query_wifi_bssid_location(wifi["bssid"])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                precise_future = pool.submit(SystemController.get_precise_location, wifi)
+                geo_future = pool.submit(SystemController.get_geolocation)
+                battery = SystemController.get_battery_status()
+                session = SystemController.get_session_state()
+                vpn = SystemController.detect_vpn_interfaces()
+                gw = SystemController.get_hardware_gateway()
+                geo = geo_future.result()
+                precise = precise_future.result()
+            physical_geo = precise if precise.get("ok") else None
 
             username = os.environ.get("USERNAME") or os.environ.get("USER") or "Unknown"
             hostname = os.environ.get("COMPUTERNAME") or socket.gethostname()
@@ -835,6 +1006,7 @@ class SystemController:
                 "wifi": wifi,
                 "geo": geo,
                 "physical_geo": physical_geo,
+                "precise_geo": precise,
                 "vpn": vpn,
                 "gateway": gw,
                 "hardware_gateway": gw,

@@ -312,6 +312,25 @@ def write_env_values(env_path: Path, values: Dict[str, str]) -> None:
         logger.error(f"Error persisting values in {env_path.name}: {e}")
 
 
+class AgentHTTPError(Exception):
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def raise_for_agent_status(r: httpx.Response) -> None:
+    """Like raise_for_status, but surfaces the agent's own error detail instead of a generic HTTP message."""
+    if r.is_success:
+        return
+    detail = ""
+    try:
+        body = r.json()
+        detail = str(body.get("detail") or body.get("error") or "") if isinstance(body, dict) else ""
+    except Exception:
+        detail = r.text.strip()[:300]
+    raise AgentHTTPError(detail or f"Agent returned HTTP {r.status_code}", r.status_code)
+
+
 class AgentClient:
     """
     Hybrid client for communicating with a PC agent.
@@ -389,7 +408,7 @@ class AgentClient:
         if self.is_local:
             try:
                 r = await self._get("/health", timeout=2.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception:
                 pass
@@ -398,7 +417,7 @@ class AgentClient:
             return {"status": "online", "network": info.get("network", "Remote")}
         try:
             r = await self._get("/health", timeout=3.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception:
             return None
@@ -408,7 +427,7 @@ class AgentClient:
         if self.is_local:
             try:
                 r = await self._get("/status", timeout=5.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local status HTTP failed: {e}. Trying cloud relay...")
@@ -419,7 +438,7 @@ class AgentClient:
             elif "error" in res:
                 raise Exception(res["error"])
         r = await self._get("/status", timeout=15.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def screenshot(self, chat_id: Optional[int] = None) -> Any:
@@ -427,7 +446,7 @@ class AgentClient:
         if self.is_local:
             try:
                 r = await self._get("/screenshot", timeout=20.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.content
             except Exception as e:
                 logger.debug(f"Local screenshot HTTP failed: {e}. Trying relay...")
@@ -437,31 +456,33 @@ class AgentClient:
                 return {"direct_upload": True}
             raise Exception(res.get("error", "Remote screenshot failed"))
         r = await self._get("/screenshot", timeout=30.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.content
 
     async def webcam(self, chat_id: Optional[int] = None) -> Any:
         if self.is_local:
             try:
-                r = await self._get("/webcam", timeout=20.0)
-                r.raise_for_status()
+                r = await self._get("/webcam", timeout=30.0)
+                raise_for_agent_status(r)
                 return r.content
+            except AgentHTTPError:
+                raise
             except Exception as e:
                 logger.debug(f"Local webcam HTTP failed: {e}. Trying relay...")
         if self.should_use_relay() and chat_id:
             res = await commander_relay.send_command(self.name, "webcam", {"chat_id": chat_id}, timeout=50.0)
             if res.get("ok"):
                 return {"direct_upload": True}
-            raise Exception(res.get("error", "Remote webcam failed"))
+            raise AgentHTTPError(res.get("error", "Remote webcam failed"), 0)
         r = await self._get("/webcam", timeout=30.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.content
 
     async def record_screen(self, duration: int, chat_id: Optional[int] = None) -> Any:
         if self.is_local:
             try:
                 r = await self._post(f"/record/screen?duration={duration}", timeout=duration + 35.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.content
             except Exception as e:
                 logger.debug(f"Local screen record HTTP failed: {e}. Trying relay...")
@@ -471,14 +492,14 @@ class AgentClient:
                 return {"direct_upload": True}
             raise Exception(res.get("error", "Remote screen recording failed"))
         r = await self._post(f"/record/screen?duration={duration}", timeout=duration + 45.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.content
 
     async def record_webcam(self, duration: int, chat_id: Optional[int] = None) -> Any:
         if self.is_local:
             try:
                 r = await self._post(f"/record/webcam?duration={duration}", timeout=duration + 35.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.content
             except Exception as e:
                 logger.debug(f"Local webcam record HTTP failed: {e}. Trying relay...")
@@ -488,7 +509,7 @@ class AgentClient:
                 return {"direct_upload": True}
             raise Exception(res.get("error", "Remote webcam recording failed"))
         r = await self._post(f"/record/webcam?duration={duration}", timeout=duration + 45.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.content
 
     async def cast_web_start(self) -> dict:
@@ -497,7 +518,7 @@ class AgentClient:
             if res.get("ok"):
                 return res
         r = await self._post("/cast/web/start", timeout=30.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def cast_web_stop(self) -> dict:
@@ -506,7 +527,7 @@ class AgentClient:
             if res.get("ok"):
                 return res
         r = await self._post("/cast/web/stop")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def cast_status(self) -> dict:
@@ -516,7 +537,7 @@ class AgentClient:
                 return res.get("status", {})
         try:
             r = await self._get("/cast/status", timeout=5.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception:
             return {"is_web_streaming": False, "is_rtmp_streaming": False}
@@ -528,7 +549,7 @@ class AgentClient:
                 import base64
                 return base64.b64decode(res["frame_b64"])
         r = await self._get(f"/cast/frame?quality={quality}&max_width={max_width}", timeout=10.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.content
 
     async def switch_desktop(self, action: str = "next") -> dict:
@@ -536,7 +557,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "switch_desktop", {"action": action}, timeout=10.0)
         try:
             r = await self._post(f"/desktop/switch?action={action}", timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "msg": f"Desktop switch failed: {e}", "error": str(e)}
@@ -546,7 +567,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "windows_list", {"limit": limit}, timeout=10.0)
         try:
             r = await self._get(f"/windows?limit={limit}", timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "windows": [], "error": str(e)}
@@ -556,7 +577,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "window_focus", {"target": str(target)}, timeout=10.0)
         try:
             r = await self._post(f"/windows/focus?target={urllib.parse.quote(str(target))}", timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "msg": f"Focus failed: {e}", "error": str(e)}
@@ -566,7 +587,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "window_cycle", {"direction": direction}, timeout=10.0)
         try:
             r = await self._post(f"/windows/cycle?direction={direction}", timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "msg": f"Cycle window failed: {e}", "error": str(e)}
@@ -577,7 +598,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "mouse_input", params, timeout=10.0)
         try:
             r = await self._post("/input/mouse", json=params, timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -587,7 +608,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "type_text", {"text": text}, timeout=10.0)
         try:
             r = await self._post("/input/type", json={"text": text}, timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "msg": str(e), "error": str(e)}
@@ -597,7 +618,7 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "press_key", {"key": key}, timeout=10.0)
         try:
             r = await self._post("/input/key", json={"key": key}, timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "msg": str(e), "error": str(e)}
@@ -607,19 +628,19 @@ class AgentClient:
             return await commander_relay.send_command(self.name, "get_cursor", timeout=10.0)
         try:
             r = await self._get("/input/cursor", timeout=10.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     async def cast_rtmp_start(self, url: str) -> dict:
         r = await self._post("/cast/rtmp/start", data={"url": url})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def cast_rtmp_stop(self) -> dict:
         r = await self._post("/cast/rtmp/stop")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def processes(self, count: int = 15) -> dict:
@@ -628,7 +649,7 @@ class AgentClient:
             if res.get("ok"):
                 return {"processes": res.get("processes", [])}
         r = await self._get(f"/processes?count={count}")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def kill_process(self, target: str) -> dict:
@@ -636,7 +657,7 @@ class AgentClient:
             res = await commander_relay.send_command(self.name, "kill_process", {"target": target}, timeout=10.0)
             return {"success": res.get("ok", False), "message": res.get("msg", "")}
         r = await self._post("/kill", data={"target": target})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def run_cmd(self, command: str) -> dict:
@@ -644,12 +665,12 @@ class AgentClient:
             res = await commander_relay.send_command(self.name, "cmd", {"command": command}, timeout=40.0)
             return {"output": res.get("output", "")}
         r = await self._post("/cmd", data={"command": command}, timeout=60.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def open_target(self, target: str) -> dict:
         r = await self._post("/open", data={"target": target})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def browse_directory(self, path: str = "") -> dict:
@@ -659,7 +680,7 @@ class AgentClient:
                 return res
         try:
             r = await self._get(f"/browse?path={urllib.parse.quote(path)}", timeout=25.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json()
         except Exception as e:
             return {"ok": False, "error": str(e), "items": [], "current_path": path}
@@ -672,7 +693,7 @@ class AgentClient:
             else:
                 raise Exception(res.get("error", "File download failed over relay"))
         r = await self._get(f"/file?path={urllib.parse.quote(path)}", timeout=60.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         filename = Path(path).name or "file"
         cd = r.headers.get("content-disposition", "")
         if "filename=" in cd:
@@ -685,7 +706,7 @@ class AgentClient:
             try:
                 files = {"file": (filename, content)}
                 r = await self._post("/upload", files=files, timeout=60.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local upload_file HTTP failed: {e}. Trying relay...")
@@ -701,7 +722,7 @@ class AgentClient:
 
         files = {"file": (filename, content)}
         r = await self._post("/upload", files=files, timeout=60.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def get_clipboard(self) -> str:
@@ -709,7 +730,7 @@ class AgentClient:
             res = await commander_relay.send_command(self.name, "clipboard_get", timeout=10.0)
             return res.get("text", "")
         r = await self._get("/clipboard")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json().get("content", "")
 
     async def set_clipboard(self, text: str) -> bool:
@@ -717,7 +738,7 @@ class AgentClient:
             res = await commander_relay.send_command(self.name, "clipboard_set", {"text": text}, timeout=10.0)
             return res.get("ok", False)
         r = await self._post("/clipboard", data={"text": text})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json().get("success", False)
 
     async def speak(self, text: str) -> bool:
@@ -725,7 +746,7 @@ class AgentClient:
             res = await commander_relay.send_command(self.name, "tts", {"text": text}, timeout=15.0)
             return res.get("ok", False)
         r = await self._post("/tts", data={"text": text})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json().get("success", False)
 
     async def play_audio(self, filename: str, content: bytes) -> dict:
@@ -734,7 +755,7 @@ class AgentClient:
             try:
                 files = {"file": (filename, content)}
                 r = await self._post("/play-audio", files=files, timeout=60.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local play_audio HTTP failed: {e}. Trying relay...")
@@ -748,35 +769,35 @@ class AgentClient:
 
         files = {"file": (filename, content)}
         r = await self._post("/play-audio", files=files, timeout=60.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def power_sleep(self) -> dict:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "sleep", timeout=10.0)
         r = await self._post("/power/sleep")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def power_lock(self) -> dict:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "lock", timeout=10.0)
         r = await self._post("/power/lock")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def power_shutdown(self, delay: int = 0) -> dict:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "shutdown", {"delay": delay}, timeout=10.0)
         r = await self._post(f"/power/shutdown?delay={delay}")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def power_restart(self, delay: int = 5) -> dict:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "restart", {"delay": delay}, timeout=10.0)
         r = await self._post(f"/power/restart?delay={delay}")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def power_cancel_shutdown(self) -> bool:
@@ -790,14 +811,14 @@ class AgentClient:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "monitor_on", timeout=10.0)
         r = await self._post("/monitor/on")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def monitor_off(self) -> dict:
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "monitor_off", timeout=10.0)
         r = await self._post("/monitor/off")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def media_control(self, action: str):
@@ -808,12 +829,12 @@ class AgentClient:
 
     async def alarm_status(self) -> dict:
         r = await self._get("/alarm/status")
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def alarm_set(self, seconds: int, label: str) -> dict:
         r = await self._post("/alarm/set", data={"seconds": seconds, "label": label})
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def alarm_stop(self) -> bool:
@@ -853,7 +874,7 @@ class AgentClient:
     async def get_events(self) -> list:
         try:
             r = await self._get("/events", timeout=3.0)
-            r.raise_for_status()
+            raise_for_agent_status(r)
             return r.json().get("events", [])
         except Exception:
             return []
@@ -861,18 +882,18 @@ class AgentClient:
     async def get_tracking(self) -> dict:
         if self.is_local:
             try:
-                r = await self._get("/tracking", timeout=10.0)
-                r.raise_for_status()
+                r = await self._get("/tracking", timeout=45.0)
+                raise_for_agent_status(r)
                 return r.json().get("tracking", {})
             except Exception as e:
                 logger.debug(f"Local tracking HTTP failed: {e}. Trying relay...")
         if self.should_use_relay():
-            res = await commander_relay.send_command(self.name, "tracking", timeout=20.0)
+            res = await commander_relay.send_command(self.name, "tracking", timeout=45.0, retries=0)
             if res.get("ok"):
                 return res.get("tracking", {})
             raise Exception(res.get("error", "Failed to retrieve tracking over relay"))
-        r = await self._get("/tracking", timeout=20.0)
-        r.raise_for_status()
+        r = await self._get("/tracking", timeout=45.0)
+        raise_for_agent_status(r)
         return r.json().get("tracking", {})
 
     async def lockdown_enable(self, silent: bool = False, alarm: bool = True, chat_id: Optional[int] = None) -> dict:
@@ -880,42 +901,42 @@ class AgentClient:
         if self.is_local:
             try:
                 r = await self._post("/lockdown/enable", json=payload, timeout=15.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local lockdown_enable HTTP failed: {e}. Trying relay...")
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "lockdown_enable", payload, timeout=25.0)
         r = await self._post("/lockdown/enable", json=payload, timeout=25.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def lockdown_disable(self) -> dict:
         if self.is_local:
             try:
                 r = await self._post("/lockdown/disable", timeout=15.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local lockdown_disable HTTP failed: {e}. Trying relay...")
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "lockdown_disable", timeout=15.0)
         r = await self._post("/lockdown/disable", timeout=15.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def lockdown_status(self) -> dict:
         if self.is_local:
             try:
                 r = await self._get("/lockdown/status", timeout=10.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local lockdown_status HTTP failed: {e}. Trying relay...")
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "lockdown_status", timeout=10.0)
         r = await self._get("/lockdown/status", timeout=10.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def rotate_secret(self, new_secret: str, fleet_id: Optional[str] = None) -> dict:
@@ -975,7 +996,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
             return res
 
         r = await self._post("/security/rotate-secret", json=self._encrypted_rotation_payload(new_secret, fleet_id), timeout=20.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def push_agent_update(self, zip_b64: Optional[str] = None, files_dict: Optional[dict] = None) -> dict:
@@ -983,7 +1004,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
         if self.is_local:
             try:
                 r = await self._post("/agent/update", json=payload, timeout=45.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local agent update failed: {e}. Trying relay...")
@@ -994,7 +1015,7 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
                 return await self.legacy_bootstrap_update()
             return res
         r = await self._post("/agent/update", json=payload, timeout=45.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     LEGACY_CHUNK_BYTES = 48 * 1024
@@ -1056,28 +1077,28 @@ subprocess.Popen(['cmd.exe', '/c', 'ping -n 3 127.0.0.1 >nul & taskkill /f /im p
         if self.is_local:
             try:
                 r = await self._post("/agent/update/rollback", json=payload, timeout=25.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local agent rollback notice: {e}. Trying relay...")
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "agent_rollback", payload, timeout=25.0)
         r = await self._post("/agent/update/rollback", json=payload, timeout=25.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
     async def get_agent_version_info(self) -> dict:
         if self.is_local:
             try:
                 r = await self._get("/agent/version", timeout=12.0)
-                r.raise_for_status()
+                raise_for_agent_status(r)
                 return r.json()
             except Exception as e:
                 logger.debug(f"Local agent version notice: {e}. Trying relay...")
         if self.should_use_relay():
             return await commander_relay.send_command(self.name, "agent_version", {}, timeout=15.0)
         r = await self._get("/agent/version", timeout=12.0)
-        r.raise_for_status()
+        raise_for_agent_status(r)
         return r.json()
 
 
@@ -2865,7 +2886,12 @@ async def handle_webcam(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
     except Exception as e:
-        err_text = f"❌ <b>Webcam failed:</b> <code>{html.escape(str(e))}</code>\n\n💡 <i>Tip: Send /net to test connection ping.</i>"
+        reason = str(e).strip()
+        for prefix in ("Webcam failed:", "Webcam capture failed:"):
+            reason = reason.removeprefix(prefix).strip()
+        reason = reason or "Unknown error"
+        tip = "" if isinstance(e, AgentHTTPError) else "\n\n💡 <i>Tip: Send /net to test the connection.</i>"
+        err_text = f"❌ <b>Webcam failed on {html.escape(label)}:</b>\n{html.escape(reason)}{tip}"
         if msg:
             await safe_edit_text(msg, err_text, parse_mode="HTML")
         else:
@@ -4008,6 +4034,55 @@ async def handle_sleep(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── Tracking & Geolocation Dossier ─────────────────────────────────────
 
+def format_tracking_location(data: dict) -> Tuple[str, float, float]:
+    """Location section of the tracking dossier, preferring the precise device position over the IP estimate."""
+    geo = data.get("geo") or {}
+    precise = data.get("precise_geo") or {}
+    if not precise.get("ok"):
+        legacy = data.get("physical_geo") or geo.get("physical_bssid_location")
+        if isinstance(legacy, dict) and (legacy.get("lat") or legacy.get("lon")):
+            precise = dict(legacy, ok=True)
+
+    ip_lat = float(geo.get("lat", 0.0) or 0.0)
+    ip_lon = float(geo.get("lon", 0.0) or 0.0)
+    ip_place = ", ".join(html.escape(str(p)) for p in (geo.get("city"), geo.get("region"), geo.get("country")) if p)
+
+    if precise.get("ok"):
+        lat, lon = float(precise["lat"]), float(precise["lon"])
+        place = precise.get("place") or {}
+        parts = [place.get(k) for k in ("area", "town", "region", "country") if place.get(k)]
+        place_str = html.escape(", ".join(dict.fromkeys(parts))) or "Unknown place"
+        acc = precise.get("accuracy_m")
+        acc_str = f" (± {acc:,} m)" if acc else ""
+        text = (
+            f"🎯 <b>LOCATION:</b>\n"
+            f"• <b>Place:</b> <b>{place_str}</b>\n"
+            + (f"• <b>Road:</b> {html.escape(place['road'])}\n" if place.get("road") else "")
+            + f"• <b>Coordinates:</b> <code>{lat:.5f}, {lon:.5f}</code>{acc_str}\n"
+            f"• <b>Source:</b> <i>{html.escape(precise.get('source', 'Device position'))}</i>\n"
+            f"• <b>Map:</b> <a href=\"https://www.google.com/maps?q={lat},{lon}\">Google Maps</a> | "
+            f"<a href=\"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=17/{lat}/{lon}\">OpenStreetMap</a>\n"
+        )
+        if ip_place:
+            text += f"• <i>IP-based guess (often far off): {ip_place}</i>\n"
+        return text, lat, lon
+
+    text = "🗺️ <b>LOCATION (approximate, from internet IP):</b>\n"
+    if ip_lat or ip_lon:
+        text += (
+            f"• <b>Area:</b> <b>{ip_place or 'Unknown'}</b>\n"
+            f"• <b>Coordinates:</b> <code>{ip_lat:.4f}, {ip_lon:.4f}</code>\n"
+            f"• ⚠️ <i>IP location only shows where the internet provider routes traffic; it can be 100+ km off.</i>\n"
+        )
+    else:
+        text += "• Location unavailable (PC appears to be offline).\n"
+    if precise.get("hint"):
+        text += f"• 💡 <i>{html.escape(precise['hint'])}</i>\n"
+    elif precise.get("error"):
+        text += f"• <i>Precise position: {html.escape(str(precise['error']))}</i>\n"
+    return text, ip_lat, ip_lon
+
+
 async def handle_track(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_access(update, context):
         return
@@ -4040,12 +4115,6 @@ async def handle_track(update: Update, context: ContextTypes.DEFAULT_TYPE):
         vpn = data.get("vpn", {})
         hw_gw = data.get("hardware_gateway", {})
 
-        lat = float(geo.get("lat", 0.0) or 0.0)
-        lon = float(geo.get("lon", 0.0) or 0.0)
-
-        city = geo.get("city") or "Unknown City"
-        region = geo.get("region") or "Unknown Region"
-        country = geo.get("country") or "Unknown Country"
         isp = geo.get("isp") or "Unknown ISP"
         pub_ip = geo.get("ip") or "Unknown"
 
@@ -4073,26 +4142,7 @@ async def handle_track(update: Update, context: ContextTypes.DEFAULT_TYPE):
             v_items = [f"• <code>{v.get('ssid', 'Hidden')}</code> ({v.get('bssid', '')}) [{v.get('signal', '')}]" for v in visible[:3]]
             visible_str = "\n📶 <b>Nearby Visible Wi-Fi APs:</b>\n" + "\n".join(v_items) + "\n"
 
-        map_links = ""
-        if lat != 0.0 or lon != 0.0:
-            map_links = f"• <b>Map Links:</b> <a href=\"{geo.get('google_maps', '')}\">Google Maps</a> | <a href=\"{geo.get('osm_maps', '')}\">OpenStreetMap</a>\n"
-
-        phys_bssid_loc = geo.get("physical_bssid_location")
-        phys_loc_str = ""
-        pin_lat = lat
-        pin_lon = lon
-        if phys_bssid_loc and isinstance(phys_bssid_loc, dict):
-            p_lat = float(phys_bssid_loc.get("lat", 0.0) or 0.0)
-            p_lon = float(phys_bssid_loc.get("lon", 0.0) or 0.0)
-            if p_lat != 0.0 or p_lon != 0.0:
-                pin_lat = p_lat
-                pin_lon = p_lon
-                source = phys_bssid_loc.get("source", "Wi-Fi BSSID Triangulation")
-                phys_loc_str = (
-                    f"\n🎯 <b>HARDWARE BSSID POSITION (Anti-VPN Anchor):</b>\n"
-                    f"• <b>Physical Pin:</b> <code>{p_lat:.5f}, {p_lon:.5f}</code> (<i>{source}</i>)\n"
-                    f"• <b>Hardware Map:</b> <a href=\"https://www.google.com/maps?q={p_lat},{p_lon}\">Google Maps</a>\n"
-                )
+        location_str, pin_lat, pin_lon = format_tracking_location(data)
 
         text = (
             f"📍 <b>LAPTOP TRACKING DOSSIER — {html.escape(label)}</b>\n"
@@ -4107,11 +4157,7 @@ async def handle_track(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• <b>Active Wi-Fi:</b> <code>{html.escape(wifi_ssid)}</code> (BSSID: <code>{html.escape(wifi_bssid)}</code>)\n"
             f"• <b>Signal / Channel:</b> <code>{html.escape(wifi_sig)}</code> (Ch: <code>{html.escape(wifi_chan)}</code>)\n"
             f"• <b>Public IP:</b> <code>{html.escape(pub_ip)}</code> (<i>{html.escape(isp)}</i>)\n\n"
-            f"🗺️ <b>GEOLOCATION:</b>\n"
-            f"• <b>Location:</b> <b>{html.escape(city)}, {html.escape(region)}, {html.escape(country)}</b>\n"
-            f"• <b>Coordinates:</b> <code>{lat:.4f}, {lon:.4f}</code>\n"
-            f"{map_links}"
-            f"{phys_loc_str}"
+            f"{location_str}"
             f"{visible_str}"
         )
 
