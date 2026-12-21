@@ -45,6 +45,8 @@ PC Remote Sentinel implements defense-in-depth security mechanisms:
 ### 1. Cryptographic Relay Security (AES-256-GCM)
 - All remote telemetry, heartbeats, and commands transmitted across the Cloud Relay are encrypted using **AES-256-GCM** with a 12-byte random cryptographic nonce generated per message.
 - Cryptographic verification tags ensure that message payloads cannot be tampered with in transit.
+- **Post-quantum key exchange**: per-PC keys (`/securefleet`) are agreed with X25519 combined with ML-KEM-768 (FIPS 203). AES-256-GCM and HMAC-SHA-256 are not broken by known quantum attacks. Both PCs need `cryptography` 48 or newer; otherwise the exchange falls back to X25519 alone and the bot says so.
+- **The TLS link to the broker is not post-quantum** on the default public broker, so confidentiality rests on the AES-256-GCM layer. That layer is only as strong as its key: let the bot generate the fleet secret (`/rotatesecret`) and do not type a memorable one.
 - **Topic Hashing**: MQTT topic paths are derived from `SHA-256(FLEET_SECRET)` to prevent eavesdropping or topic enumeration on public brokers.
 
 ### 2. Intruder Detection & Alerting
@@ -81,7 +83,7 @@ PC Remote Sentinel implements defense-in-depth security mechanisms:
 - Camera and screen recording routines utilize mutex locking to prevent hardware race conditions or device driver crashes.
 
 ### Known Limitations
-- **Shared fleet secret until you run `/securefleet`.** Until a PC has its own key it holds the shared `FLEET_SECRET`, so whoever controls such a PC can command every other PC that is still on the shared secret. Run `/securefleet` to give each PC its own key (agreed over X25519, never sent over the network); the shared secret is then deleted from that PC and is only used to enroll new installs. Then rotate the shared secret with `/rotatesecret` if it may have leaked.
+- **Shared fleet secret until you run `/securefleet`.** Until a PC has its own key it holds the shared `FLEET_SECRET`, so whoever controls such a PC can command every other PC that is still on the shared secret. Run `/securefleet` to give each PC its own key (agreed over a hybrid X25519 + ML-KEM-768 exchange, never sent over the network); the shared secret is then deleted from that PC and is only used to enroll new installs. Then rotate the shared secret with `/rotatesecret` if it may have leaked.
 - **Agents hold the bot token** (for direct media upload). An agent compromise therefore also exposes the Telegram bot token.
 - LAN responses (screenshots, command output) are signed-request but not encrypted. Prefer the cloud relay on untrusted networks.
 - `deploy_network.bat` serves `deploy_config.env` (fleet secret + bot token) over plain HTTP to anyone holding the one-liner URL. Run it only on networks you trust, and stop it when you are done.

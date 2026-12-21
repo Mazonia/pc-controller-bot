@@ -5,6 +5,7 @@ from pathlib import Path
 
 os.environ["FLEET_SECRET"] = "test-fleet-secret-for-unit-tests-only-0123"
 os.environ["AGENT_SECRET"] = ""
+os.environ["PC_KEY"] = ""  # a real per-PC key in agent.env would override the test secret
 os.environ.setdefault("ALLOW_INSECURE_DEFAULT_SECRET", "")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

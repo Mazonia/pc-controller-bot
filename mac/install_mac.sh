@@ -116,7 +116,7 @@ echo -e "${CYAN}[+] Installing Core Sentinel packages...${NC}"
     "fastapi>=0.104.0" \
     "uvicorn>=0.23.0" \
     "paho-mqtt>=2.0.0" \
-    "cryptography>=41.0.0" \
+    "cryptography>=48.0.0" \
     "httpx>=0.25.0" \
     "psutil>=5.9.0" \
     "pillow>=10.0.0" \

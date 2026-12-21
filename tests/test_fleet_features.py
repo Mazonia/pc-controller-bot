@@ -57,6 +57,37 @@ def test_key_exchange_never_sends_key_and_removes_shared_secret(agent_env):
     assert agent.pc_key_commit(pc_key_commit_proof(key))["ok"] is False  # single use
 
 
+def _hybrid(agent, tamper=False):
+    from fleet_relay import mlkem_decapsulate, mlkem_keypair
+    priv, bot_pub = x25519_keypair()
+    kem_priv, kem_pub = mlkem_keypair()
+    assert kem_pub, "ML-KEM must be available (cryptography >= 48)"
+    res = agent.pc_key_exchange(bot_pub, FID, kem_pub)
+    ct = res["kem_ct"]
+    if tamper:
+        ct = ("A" if ct[0] != "A" else "B") + ct[1:]
+    key = derive_exchanged_pc_key(priv, res["agent_pub"], "PC1", FID, mlkem_decapsulate(kem_priv, ct),
+                                  (bot_pub, res["agent_pub"], kem_pub, ct))
+    return key, derive_exchanged_pc_key(priv, res["agent_pub"], "PC1", FID)
+
+
+def test_hybrid_exchange_is_not_recoverable_from_x25519_alone(agent_env):
+    agent, _ = agent_env
+    key, x25519_only = _hybrid(agent)
+    assert key != x25519_only  # breaking X25519 later does not reveal the key
+    assert agent.pc_key_commit(pc_key_commit_proof(x25519_only))["ok"] is False
+    assert agent.pc_key_commit(pc_key_commit_proof(key))["ok"] is True
+    assert agent.PC_KEY == key
+
+
+def test_hybrid_exchange_rejects_tampering(agent_env):
+    agent, _ = agent_env
+    key, _ = _hybrid(agent, tamper=True)
+    assert agent.pc_key_commit(pc_key_commit_proof(key))["ok"] is False
+    _, bot_pub = x25519_keypair()
+    assert agent.pc_key_exchange(bot_pub, FID, "not-a-key")["ok"] is False
+
+
 def test_key_commit_expires(agent_env):
     agent, _ = agent_env
     priv, bot_pub = x25519_keypair()
@@ -110,7 +141,9 @@ def test_agent_and_commander_agree_on_topics_with_pinned_fleet_id():
     assert agent_relay.topic_status.startswith(cr.prefix + "/") and agent_relay.topic_cmd == f"{cr.prefix}/cmd/PC1"
 
 
-def test_bot_issue_pc_key_end_to_end(agent_env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("agent_kem,bot_kem,expected", [
+    (True, True, "x25519+mlkem768"), (False, True, "x25519"), (True, False, "x25519")])
+def test_bot_issue_pc_key_end_to_end(agent_env, tmp_path, monkeypatch, agent_kem, bot_kem, expected):
     """The bot's issue flow against the real agent handler, wired in-process instead of over MQTT."""
     import bot
     agent, _ = agent_env
@@ -133,11 +166,18 @@ def test_bot_issue_pc_key_end_to_end(agent_env, tmp_path, monkeypatch):
     relay.send_command = fake_send
     monkeypatch.setattr(bot, "commander_relay", relay)
 
-    status, _ = asyncio.run(bot.issue_pc_key("PC1"))
+    if not agent_kem:  # agent PC with an older cryptography package
+        monkeypatch.setattr(agent, "mlkem_keypair", lambda: (None, None))
+    if not bot_kem:
+        monkeypatch.setattr(bot, "mlkem_keypair", lambda: (None, None))
+
+    status, msg = asyncio.run(bot.issue_pc_key("PC1"))
     assert status == "ok"
+    assert ("not quantum-resistant" in msg) == (expected == "x25519")
     fleet = json.loads(fleet_file.read_text())
     rec = fleet["pcs"][0]
     assert rec["pc_key"] == agent.PC_KEY and "pending_pc_key" not in rec
+    assert rec["key_exchange"] == expected and "pending_key_exchange" not in rec
     assert fleet["fleet_id"] == relay.fleet_id == agent.FLEET_ID
     assert [c for c, _ in sent] == ["pc_key_exchange", "pc_key_commit"]
     assert all(sec == SHARED for _, sec in sent)  # first issue goes over the shared channel...

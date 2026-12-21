@@ -52,7 +52,8 @@ from telegram.ext import (
 import config
 from fleet_relay import (FleetCommanderRelay, FleetCrypto, sign_lan_request, is_valid_fleet_id, derive_fleet_id,
                          AGENT_PROTOCOL_VERSION,
-                         x25519_keypair, derive_exchanged_pc_key, pc_key_commit_proof)
+                         x25519_keypair, derive_exchanged_pc_key, pc_key_commit_proof,
+                         mlkem_keypair, mlkem_decapsulate, KEX_HYBRID, KEX_CLASSICAL)
 from health_monitor import HealthMonitor
 import scheduler as sched_mod
 from manager_auth import manager_auth, DEFAULT_ROLE_PERMISSIONS, PERMISSION_KEYS
@@ -4739,6 +4740,7 @@ def on_pc_key_confirmed(name: str) -> None:
     rec = find_pc(fleet, name)
     if rec and rec.get("pending_pc_key"):
         rec["pc_key"] = rec.pop("pending_pc_key")
+        rec["key_exchange"] = rec.pop("pending_key_exchange", KEX_CLASSICAL)
         rec["key_issued_at"] = datetime.now(timezone.utc).isoformat()
         save_fleet(fleet)
         logger.success(f"🔑 {name} now uses its own key")
@@ -4750,6 +4752,7 @@ def _drop_pending_key(name: str) -> None:
     fleet = load_fleet()
     rec = find_pc(fleet, name)
     if rec and rec.pop("pending_pc_key", None):
+        rec.pop("pending_key_exchange", None)
         save_fleet(fleet)
 
 
@@ -4769,7 +4772,8 @@ async def on_legacy_key_status(bot, name: str) -> None:
 
 async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
     """
-    Give one PC its own key with a two-phase X25519 exchange. Returns (status, message),
+    Give one PC its own key with a two-phase hybrid (X25519 + ML-KEM-768) exchange, or
+    X25519 alone if either side lacks ML-KEM. Returns (status, message),
     status in {"ok", "pending", "error"}.
     """
     fleet = load_fleet()
@@ -4786,8 +4790,12 @@ async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
     agent = AgentClient(rec, get_fleet_secret(fleet) if use_legacy else key_for_pc(rec, fleet))
 
     priv, bot_pub = x25519_keypair()
+    kem_priv, bot_kem_pub = mlkem_keypair()
+    params = {"bot_pub": bot_pub, "fleet_id": fid}
+    if bot_kem_pub:
+        params["bot_kem_pub"] = bot_kem_pub
     try:
-        res = await agent.pc_key_request("pc_key_exchange", {"bot_pub": bot_pub, "fleet_id": fid}, use_legacy)
+        res = await agent.pc_key_request("pc_key_exchange", params, use_legacy)
     except Exception as e:
         res = {"ok": False, "error": str(e)}
     if not res.get("ok") or not res.get("agent_pub"):
@@ -4796,7 +4804,14 @@ async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
             err = "agent is too old: run /update on it first"
         return "error", err
     try:
-        new_key = derive_exchanged_pc_key(priv, res["agent_pub"], name, fid)
+        kem_ct = res.get("kem_ct")
+        if kem_priv is not None and kem_ct:
+            kex = KEX_HYBRID
+            new_key = derive_exchanged_pc_key(priv, res["agent_pub"], name, fid, mlkem_decapsulate(kem_priv, kem_ct),
+                                              (bot_pub, res["agent_pub"], bot_kem_pub, kem_ct))
+        else:
+            kex = KEX_CLASSICAL
+            new_key = derive_exchanged_pc_key(priv, res["agent_pub"], name, fid)
     except Exception:
         return "error", "invalid key exchange reply"
 
@@ -4805,6 +4820,7 @@ async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
     fleet = load_fleet()
     rec = find_pc(fleet, name)
     rec["pending_pc_key"] = new_key
+    rec["pending_key_exchange"] = kex
     save_fleet(fleet)
     if commander_relay:
         commander_relay.set_pending_pc_key(name, new_key)
@@ -4818,7 +4834,11 @@ async def issue_pc_key(name: str, use_legacy: bool = False) -> Tuple[str, str]:
             commander_relay.confirm_pc_key(name)
         else:
             on_pc_key_confirmed(name)
-        return "ok", "now uses its own key"
+        if kex == KEX_HYBRID:
+            return "ok", "now uses its own key (quantum-resistant exchange)"
+        where = "that PC" if kem_priv is not None else "the bot's PC"
+        return "ok", ("now uses its own key, but the exchange was not quantum-resistant: "
+                      f"update the agent and install cryptography 48 or newer on {where}, then run /securefleet rekey")
     err = str(res.get("error", ""))
     if "did not respond" in err or "not connected" in err.lower():
         return "pending", "no reply yet; it will be confirmed automatically when the PC checks in"
@@ -4843,6 +4863,8 @@ async def handle_securefleet(update: Update, context: ContextTypes.DEFAULT_TYPE)
         def row(p):
             dot = "🟢" if pc_is_reachable(p, online) else "🔴"
             pend = " ⏳" if p.get("pending_pc_key") else ""
+            if p.get("pc_key") and p.get("key_exchange") != KEX_HYBRID:
+                pend += " <i>(not quantum-resistant: /securefleet rekey)</i>"
             return f"{dot} {html.escape(p.get('label', p['name']))}{pend}"
         lines = [
             "🔐 <b>PER-PC KEYS</b>",
@@ -4854,7 +4876,8 @@ async def handle_securefleet(update: Update, context: ContextTypes.DEFAULT_TYPE)
             *([row(p) for p in keyed] or ["<i>none yet</i>"]),
             f"\n🔓 <b>Shared secret ({len(shared)}):</b>",
             *([row(p) for p in shared] or ["<i>none</i>"]),
-            "\n<i>Keys are agreed with an X25519 exchange: they never travel over the network. "
+            "\n<i>Keys are agreed with a hybrid X25519 + ML-KEM-768 exchange: they never travel over the network, "
+            "and recorded traffic stays safe from future quantum computers. "
             "Offline PCs keep working on their current key; issue theirs when they're back. "
             "Agents must be up to date (/updateall).</i>",
         ]

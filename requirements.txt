@@ -1,7 +1,7 @@
 # PC Remote Sentinel — Full Requirements (Windows PC Agent + Commander)
 python-telegram-bot>=21.0
 paho-mqtt>=2.0.0
-cryptography>=41.0.0
+cryptography>=48.0.0
 httpx>=0.25.0
 fastapi>=0.100.0
 uvicorn>=0.23.0

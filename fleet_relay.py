@@ -51,7 +51,7 @@ QUARANTINE_ALLOWED_COMMANDS = {"health", "status", "ping", "rotate_fleet_secret"
 
 # Bumped whenever agents gain commands the bot relies on. Agents report it in their
 # heartbeat; the bot flags PCs reporting less (or nothing) as needing /update.
-AGENT_PROTOCOL_VERSION = 3
+AGENT_PROTOCOL_VERSION = 4
 
 MAX_COMMAND_AGE_SECONDS = 300      # reject commands older/newer than this (clock skew tolerance)
 REPLAY_CACHE_SECONDS = 900
@@ -291,9 +291,44 @@ def generate_pc_key() -> str:
     return _secrets.token_urlsafe(32)
 
 
-# Per-PC keys are agreed with X25519 so the key itself never crosses the broker.
-# Issuing it encrypted under the shared secret would let anyone holding that
-# secret read the new key off the public broker.
+# Per-PC keys are agreed with a key exchange so the key itself never crosses the
+# broker. Issuing it encrypted under the shared secret would let anyone holding
+# that secret read the new key off the public broker.
+#
+# The exchange is hybrid: X25519 plus ML-KEM-768 (FIPS 203). The broker is public,
+# so traffic can be recorded today and attacked later; a quantum computer would
+# break X25519 alone. The derived key stays safe while either algorithm holds.
+# ML-KEM needs cryptography >= 48. A peer without it falls back to X25519 only,
+# and the bot records and reports that.
+
+KEX_HYBRID = "x25519+mlkem768"
+KEX_CLASSICAL = "x25519"
+
+
+def mlkem_keypair() -> tuple:
+    """Return (private_key, public_key_b64), or (None, None) if ML-KEM is unavailable here."""
+    import base64
+    try:
+        from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+        priv = MLKEM768PrivateKey.generate()
+    except Exception:  # library too old, or its backend lacks ML-KEM
+        return None, None
+    return priv, base64.b64encode(priv.public_key().public_bytes_raw()).decode("ascii")
+
+
+def mlkem_encapsulate(peer_pub_b64: str) -> tuple:
+    """Return (shared_secret, ciphertext_b64) for the peer's ML-KEM-768 public key."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PublicKey
+    peer = MLKEM768PublicKey.from_public_bytes(base64.b64decode(peer_pub_b64, validate=True))
+    shared, ciphertext = peer.encapsulate()
+    return shared, base64.b64encode(ciphertext).decode("ascii")
+
+
+def mlkem_decapsulate(priv, ciphertext_b64: str) -> bytes:
+    import base64
+    return priv.decapsulate(base64.b64decode(ciphertext_b64, validate=True))
+
 
 def x25519_keypair() -> tuple:
     """Return (private_key, public_key_b64)."""
@@ -305,7 +340,13 @@ def x25519_keypair() -> tuple:
     return priv, base64.b64encode(pub).decode("ascii")
 
 
-def derive_exchanged_pc_key(priv, peer_pub_b64: str, pc_name: str, fleet_id: str) -> str:
+def derive_exchanged_pc_key(priv, peer_pub_b64: str, pc_name: str, fleet_id: str,
+                            kem_shared: bytes = b"", transcript: tuple = ()) -> str:
+    """
+    Derive the per-PC key. With ``kem_shared`` the result is the hybrid key, bound to
+    ``transcript`` = (bot_pub, agent_pub, bot_kem_pub, kem_ct) as sent on the wire, so
+    any altered message makes the two sides derive different keys and the commit fails.
+    """
     import base64
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -313,6 +354,10 @@ def derive_exchanged_pc_key(priv, peer_pub_b64: str, pc_name: str, fleet_id: str
     peer = X25519PublicKey.from_public_bytes(base64.b64decode(peer_pub_b64))
     shared = priv.exchange(peer)
     info = f"sentinel-pc-key-v1|{fleet_id}|{pc_name}".encode("utf-8")
+    if kem_shared:
+        digest = hashlib.sha256("|".join(transcript).encode("utf-8")).hexdigest()
+        info = f"sentinel-pc-key-v2|{KEX_HYBRID}|{fleet_id}|{pc_name}|{digest}".encode("utf-8")
+        shared = kem_shared + shared
     key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(shared)
     return base64.urlsafe_b64encode(key).rstrip(b"=").decode("ascii")
 

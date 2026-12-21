@@ -98,6 +98,8 @@ from fleet_relay import (
     x25519_keypair,
     derive_exchanged_pc_key,
     pc_key_commit_proof,
+    mlkem_encapsulate,
+    mlkem_keypair,
     LanAuthVerifier,
     get_network_info,
     is_weak_secret,
@@ -743,22 +745,30 @@ _pending_key_exchange: dict = {}
 PC_KEY_EXCHANGE_TTL = 300
 
 
-def pc_key_exchange(bot_pub_b64: str, fleet_id: str) -> dict:
+def pc_key_exchange(bot_pub_b64: str, fleet_id: str, bot_kem_pub: str = "") -> dict:
     """
-    Phase 1: agree a per-PC key with the bot over X25519. Only public keys cross the
-    network. The derived key is held in memory until the bot commits (phase 2).
+    Phase 1: agree a per-PC key with the bot. Hybrid X25519 + ML-KEM-768 when both sides
+    support it, X25519 alone otherwise. Only public values cross the network. The derived
+    key is held in memory until the bot commits (phase 2).
     """
     fleet_id = (fleet_id or "").strip().lower()
     if not is_valid_fleet_id(fleet_id):
         return {"ok": False, "error": "Invalid fleet id."}
     try:
         priv, agent_pub = x25519_keypair()
-        key = derive_exchanged_pc_key(priv, bot_pub_b64, PC_NAME, fleet_id)
+        reply = {"ok": True, "agent_pub": agent_pub}
+        if bot_kem_pub and mlkem_keypair()[0] is not None:
+            kem_shared, kem_ct = mlkem_encapsulate(bot_kem_pub)
+            key = derive_exchanged_pc_key(priv, bot_pub_b64, PC_NAME, fleet_id, kem_shared,
+                                          (bot_pub_b64, agent_pub, bot_kem_pub, kem_ct))
+            reply["kem_ct"] = kem_ct
+        else:
+            key = derive_exchanged_pc_key(priv, bot_pub_b64, PC_NAME, fleet_id)
     except Exception:
         return {"ok": False, "error": "Invalid key exchange request."}
     _pending_key_exchange.clear()
     _pending_key_exchange.update(key=key, fleet_id=fleet_id, expires=time.time() + PC_KEY_EXCHANGE_TTL)
-    return {"ok": True, "agent_pub": agent_pub}
+    return reply
 
 
 def pc_key_commit(proof: str) -> dict:
@@ -789,7 +799,7 @@ def handle_relay_command(data: dict) -> dict:
         return rotate_fleet_secret(params.get("new_secret", ""), params.get("fleet_id"))
 
     if cmd == "pc_key_exchange":
-        return pc_key_exchange(params.get("bot_pub", ""), params.get("fleet_id", ""))
+        return pc_key_exchange(params.get("bot_pub", ""), params.get("fleet_id", ""), params.get("bot_kem_pub", ""))
 
     if cmd == "pc_key_commit":
         return pc_key_commit(params.get("proof", ""))
@@ -1414,7 +1424,8 @@ async def lan_rotate_secret(request: Request):
         if not inner:
             raise HTTPException(400, "Could not decrypt rotation payload")
         if inner.get("op") == "pc_key_exchange":
-            return pc_key_exchange(str(inner.get("bot_pub", "")), str(inner.get("fleet_id", "")))
+            return pc_key_exchange(str(inner.get("bot_pub", "")), str(inner.get("fleet_id", "")),
+                                   str(inner.get("bot_kem_pub", "")))
         if inner.get("op") == "pc_key_commit":
             return pc_key_commit(str(inner.get("proof", "")))
         return rotate_fleet_secret(str(inner.get("new_secret", "")), inner.get("fleet_id"))
