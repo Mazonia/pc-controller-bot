@@ -24,6 +24,16 @@ import config
 from bot import ensure_single_bot_instance
 
 
+def _run_cleanup_seeing_only(pid):
+    """
+    Run the real cleanup, but let it see one process only. With the full process list,
+    running the suite in the deployed folder terminated the live bot.
+    """
+    real_iter = psutil.process_iter
+    with patch("psutil.process_iter", lambda *a, **k: (p for p in real_iter(*a, **k) if p.pid == pid)):
+        ensure_single_bot_instance()
+
+
 def test_ensure_single_instance_ignores_unrelated_python_process():
     """Verify that ensure_single_bot_instance ignores generic external Python scripts."""
     # Spawn a dummy external background python process
@@ -38,7 +48,7 @@ def test_ensure_single_instance_ignores_unrelated_python_process():
         assert dummy_proc.poll() is None, "Dummy process failed to start"
 
         # Execute single bot instance cleanup
-        ensure_single_bot_instance()
+        _run_cleanup_seeing_only(dummy_proc.pid)
 
         # Verify dummy process is completely unharmed
         assert dummy_proc.poll() is None, "Generic external python process was wrongly killed!"
@@ -69,7 +79,7 @@ def test_ensure_single_instance_ignores_bot_py_in_other_directories(tmp_path):
         assert external_bot_proc.poll() is None, "External bot.py process failed to start"
 
         # Execute our cleaner
-        ensure_single_bot_instance()
+        _run_cleanup_seeing_only(external_bot_proc.pid)
 
         # The external bot in other_dir MUST STILL BE RUNNING
         assert external_bot_proc.poll() is None, (
