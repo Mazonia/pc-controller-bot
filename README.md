@@ -405,7 +405,7 @@ Install on any Windows PC with no internet, no Python and nothing to configure, 
      UNINSTALL.bat   CHECK-PC.bat   README.txt
      files\          agent, private Python runtime, enrollment config
    ```
-   - `files\runtime.zip` is a **private, prebuilt Python 3.11** (the official embeddable build) with every agent package preinstalled and test-imported at build time.
+   - `files\runtime.zip` is a **private, prebuilt Python 3.14** (the official embeddable build) with every agent package preinstalled and test-imported at build time.
    - The drive gets only the enrollment settings (`FLEET_SECRET`, `FLEET_ID`, bot token, owner IDs). It **never** gets your `.env`, `BOT_PIN`, `fleet.json` or any PC's private key.
    - An old loose-file drive layout is detected and cleaned up (only known Sentinel files are removed).
    - Re-run it (or **`UPDATE-SSD.bat`**) after updating the code; the runtime is cached, so rebuilds take seconds.

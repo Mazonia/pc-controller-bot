@@ -12,7 +12,7 @@ Run on YOUR (bot owner's) PC. Creates a clean, fully offline installer:
         files\\           ← everything else (agent, runtime, config)
 
 What makes it quick and clean on the target PC:
-  • files\\runtime.zip is a private, prebuilt Python 3.11 (official "embeddable"
+  • files\\runtime.zip is a private, prebuilt Python 3.14 (official "embeddable"
     build) with every agent package already installed. The installer just unpacks
     it to C:\\PCSentinel\\Python — no Python install, no pip, no internet, nothing
     touches the PC's own Python, no registry entries. Re-installs skip the unpack
@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "portable_cache"
-PY_EMBED_VERSION = "3.11.9"
+PY_EMBED_VERSION = "3.14.10"
 PY_EMBED_URL = f"https://www.python.org/ftp/python/{PY_EMBED_VERSION}/python-{PY_EMBED_VERSION}-embed-amd64.zip"
 FOLDER_NAME = "PC-Sentinel"
 RUNTIME_LAYOUT = 2  # bump when the runtime's construction changes (invalidates cached runtimes)
@@ -185,7 +185,7 @@ def get_embed_zip() -> Path:
 
 def pip_install_target(site: Path, offline: bool) -> subprocess.CompletedProcess:
     cmd = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-           "--target", str(site), "--platform", "win_amd64", "--python-version", "3.11",
+           "--target", str(site), "--platform", "win_amd64", "--python-version", PY_EMBED_VERSION.rsplit(".", 1)[0],
            "--implementation", "cp", "--only-binary=:all:", "--no-compile", "--upgrade",
            "-r", str(ROOT / "requirements_agent.txt")]
     if (ROOT / "wheels").exists():
